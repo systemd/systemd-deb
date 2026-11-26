@@ -1,4 +1,5 @@
 #!/usr/bin/dh-exec
+<pkg.systemd.upstream> debian/tmp/usr/share/man/man1/systemd-imds-import-initrd.service.1
 debian/tmp/usr/share/man/man1/systemd-imds-import.service.1
 debian/tmp/usr/share/man/man1/systemd-imds.1
 debian/tmp/usr/share/man/man8/systemd-imds-generator.8
