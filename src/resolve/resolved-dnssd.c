@@ -27,7 +27,7 @@
 
 #define DNSSD_SERVICE_DIRS ((const char* const*) CONF_PATHS_STRV("systemd/dnssd"))
 
-DnssdTxtData *dnssd_txtdata_free(DnssdTxtData *txt_data) {
+DnssdTxtData* dnssd_txtdata_free(DnssdTxtData *txt_data) {
         if (!txt_data)
                 return NULL;
 
@@ -37,7 +37,7 @@ DnssdTxtData *dnssd_txtdata_free(DnssdTxtData *txt_data) {
         return mfree(txt_data);
 }
 
-DnssdTxtData *dnssd_txtdata_free_all(DnssdTxtData *txt_data) {
+static DnssdTxtData* dnssd_txtdata_free_all(DnssdTxtData *txt_data) {
         DnssdTxtData *next;
 
         if (!txt_data)
@@ -50,7 +50,7 @@ DnssdTxtData *dnssd_txtdata_free_all(DnssdTxtData *txt_data) {
         return dnssd_txtdata_free_all(next);
 }
 
-DnssdRegisteredService *dnssd_registered_service_free(DnssdRegisteredService *service) {
+DnssdRegisteredService* dnssd_registered_service_free(DnssdRegisteredService *service) {
         if (!service)
                 return NULL;
 
@@ -74,10 +74,19 @@ DnssdRegisteredService *dnssd_registered_service_free(DnssdRegisteredService *se
         return mfree(service);
 }
 
+DEFINE_HASH_OPS_WITH_VALUE_DESTRUCTOR(
+        dnssd_registered_service_hash_ops,
+        char,
+        string_hash_func,
+        string_compare_func,
+        DnssdRegisteredService,
+        dnssd_registered_service_free);
+
 static int dnssd_registered_service_make_goodbye(
                 DnssdRegisteredService *service,
                 DnsScope *scope,
                 DnsAnswer **ret) {
+
         _cleanup_(dns_answer_unrefp) DnsAnswer *answer = NULL;
         size_t n_rrs = 3;
         int r;
@@ -263,7 +272,7 @@ static int dnssd_registered_service_load(Manager *manager, const char *path) {
                 TAKE_PTR(txt_data);
         }
 
-        r = hashmap_ensure_put(&manager->dnssd_registered_services, &string_hash_ops, service->id, service);
+        r = hashmap_ensure_put(&manager->dnssd_registered_services, &dnssd_registered_service_hash_ops, service->id, service);
         if (r < 0)
                 return r;
 
@@ -306,7 +315,7 @@ int dnssd_render_instance_name(Manager *m, DnssdRegisteredService *s, char **ret
         assert(s);
         assert(s->name_template);
 
-        r = specifier_printf(s->name_template, DNS_LABEL_MAX, specifier_table, NULL, m, &name);
+        r = specifier_printf(s->name_template, DNS_LABEL_MAX, specifier_table, /* root= */ NULL, m, &name);
         if (r < 0)
                 return log_debug_errno(r, "Failed to replace specifiers: %m");
 
@@ -361,17 +370,17 @@ int dnssd_update_rrs(DnssdRegisteredService *s) {
         if (r < 0)
                 return r;
 
-        r = dns_name_concat(s->type, "local", 0, &service_name);
+        r = dns_name_concat(s->type, "local", /* flags= */ 0, &service_name);
         if (r < 0)
                 return r;
-        r = dns_name_concat(n, service_name, 0, &full_name);
+        r = dns_name_concat(n, service_name, /* flags= */ 0, &full_name);
         if (r < 0)
                 return r;
         if (s->subtype) {
-                r = dns_name_concat("_sub", service_name, 0, &sub_name);
+                r = dns_name_concat("_sub", service_name, /* flags= */ 0, &sub_name);
                 if (r < 0)
                         return r;
-                r = dns_name_concat(s->subtype, sub_name, 0, &selective_name);
+                r = dns_name_concat(s->subtype, sub_name, /* flags= */ 0, &selective_name);
                 if (r < 0)
                         return r;
         }
@@ -433,10 +442,11 @@ oom:
         return -ENOMEM;
 }
 
-int dnssd_txt_item_new_from_string(const char *key, const char *value, DnsTxtItem **ret_item) {
+static int dnssd_txt_item_new_from_string(const char *key, const char *value, DnsTxtItem **ret_item) {
         size_t length;
         DnsTxtItem *i;
 
+        assert(key);
         assert(ret_item);
 
         length = strlen(key);
@@ -464,6 +474,8 @@ int dnssd_txt_item_new_from_data(const char *key, const void *data, const size_t
         size_t length;
         DnsTxtItem *i;
 
+        assert(key);
+        assert(data || size == 0);
         assert(ret_item);
 
         length = strlen(key);
@@ -491,6 +503,8 @@ int dnssd_signal_conflict(Manager *manager, const char *name) {
         DnssdRegisteredService *s;
         int r;
 
+        assert(manager);
+
         if (sd_bus_is_ready(manager->bus) <= 0)
                 return 0;
 
@@ -511,7 +525,7 @@ int dnssd_signal_conflict(Manager *manager, const char *name) {
                                                path,
                                                "org.freedesktop.resolve1.DnssdService",
                                                "Conflicted",
-                                               NULL);
+                                               /* types= */ NULL);
                         if (r < 0)
                                 return log_error_errno(r, "Cannot emit signal: %m");
 
@@ -559,7 +573,7 @@ int config_parse_dnssd_name(
                 return 0;
         }
 
-        r = specifier_printf(rvalue, DNS_LABEL_MAX, specifier_table, NULL, NULL, &name);
+        r = specifier_printf(rvalue, DNS_LABEL_MAX, specifier_table, /* root= */ NULL, /* userdata= */ NULL, &name);
         if (r < 0) {
                 log_syntax(unit, LOG_WARNING, filename, line, r,
                            "Invalid service instance name template '%s', ignoring assignment: %m", rvalue);
@@ -680,7 +694,7 @@ int config_parse_dnssd_txt(
                 DnsTxtItem *i;
                 int r;
 
-                r = extract_first_word(&rvalue, &word, NULL,
+                r = extract_first_word(&rvalue, &word, /* separators= */ NULL,
                                        EXTRACT_UNQUOTE|EXTRACT_CUNESCAPE|EXTRACT_UNESCAPE_RELAX);
                 if (r == 0)
                         break;

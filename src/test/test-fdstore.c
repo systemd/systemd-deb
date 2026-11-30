@@ -2,8 +2,8 @@
 
 /* In 'store' mode pushes a couple of memfds with known content into the supervisor's fd store via FDSTORE=1
  * sd_notify() messages. In 'check' mode reads back the fds passed via LISTEN_FDS and verifies the content
- * matches what was pushed, and that they are passed back under the names they were pushed with.
- * In 'listen' mode verifies that sd_listen_fds()
+ * matches what was pushed, and that they are passed back under the names they were pushed with. In
+ * 'wipe[=GLOB]' mode removes all or glob-matched stored fds. In 'listen' mode verifies that sd_listen_fds()
  * accepts all fds passed via LISTEN_FDS, i.e. that LISTEN_PID and LISTEN_PIDFDID refer to us. In 'exit' mode
  * exits immediately instead of staying alive. Multiple modes may be run in sequence.
  *
@@ -75,7 +75,7 @@ static int push_one(const char *fdname, const char *content) {
                 return -errno;
         }
 
-        r = sd_pid_notify_with_fds(0, /* unset_environment= */ 0, msg, &fd, 1);
+        r = sd_pid_notify_with_fds(/* pid= */ 0, /* unset_environment= */ 0, msg, &fd, 1);
         if (r < 0) {
                 errno = -r;
                 fprintf(stderr, "sd_pid_notify_with_fds(%s) failed: %m\n", fdname);
@@ -100,7 +100,7 @@ static int do_store(void) {
 
         /* Wait for our supervisor to actually process the FDSTORE messages before we exit, otherwise
          * the cgroup-based pidref to unit lookup may fail once we're gone. */
-        r = sd_notify_barrier(0, 5 * 1000 * 1000);
+        r = sd_notify_barrier(/* unset_environment= */ 0, 5 * 1000 * 1000);
         if (r < 0) {
                 errno = -r;
                 fprintf(stderr, "sd_notify_barrier failed: %m\n");
@@ -205,11 +205,28 @@ static int do_listen(void) {
         return EXIT_SUCCESS;
 }
 
+static int notify(const char *name, const char *value) {
+        int r;
+
+        r = sd_notifyf(/* unset_environment= */ 0, "%s=%s", name, value);
+        if (r < 0) {
+                errno = -r;
+                fprintf(stderr, "sd_notify(%s=%s) failed: %m\n", name, value);
+                return EXIT_FAILURE;
+        }
+        if (r == 0) {
+                fprintf(stderr, "NOTIFY_SOCKET not set\n");
+                return EXIT_FAILURE;
+        }
+
+        return EXIT_SUCCESS;
+}
+
 int main(int argc, char *argv[]) {
         int r;
 
         if (argc < 2) {
-                fprintf(stderr, "Usage: %s {store|check|listen|exit}...\n", argv[0]);
+                fprintf(stderr, "Usage: %s {store|check|listen|wipe[=GLOB]|exit}...\n", argv[0]);
                 return EXIT_FAILURE;
         }
 
@@ -222,6 +239,10 @@ int main(int argc, char *argv[]) {
                         r = do_listen();
                 else if (strcmp(argv[i], "exit") == 0)
                         return EXIT_SUCCESS;
+                else if (strcmp(argv[i], "wipe") == 0)
+                        r = notify("FDSTOREWIPE", "*");
+                else if (strncmp(argv[i], "wipe=", strlen("wipe=")) == 0)
+                        r = notify("FDSTOREWIPE", argv[i] + strlen("wipe="));
                 else {
                         fprintf(stderr, "Unknown verb: %s\n", argv[i]);
                         return EXIT_FAILURE;
@@ -240,6 +261,10 @@ int main(int argc, char *argv[]) {
                 fprintf(stderr, "Failed to install signal handlers: %m\n");
                 return EXIT_FAILURE;
         }
+
+        r = notify("READY", "1");
+        if (r != EXIT_SUCCESS)
+                return r;
 
         for (;;)
                 pause();

@@ -12,6 +12,7 @@ typedef enum TPM2Flags {
         TPM2_FLAGS_USE_PIN      = 1 << 0,
         TPM2_FLAGS_USE_PCRLOCK  = 1 << 1,
         TPM2_FLAGS_USE_ARGON2ID = 1 << 2,
+        TPM2_FLAGS_USE_FIDO2    = 1 << 3,
 } TPM2Flags;
 
 /* As per https://trustedcomputinggroup.org/wp-content/uploads/TCG_PCClient_PFP_r1p05_v23_pub.pdf a
@@ -51,6 +52,7 @@ static inline bool TPM2_PCR_MASK_VALID(uint64_t pcr_mask) {
 #define TPM2_N_HASH_ALGORITHMS 4U
 
 int dlopen_tpm2(int log_level) _dlopen_loader_;
+int dlopen_tpm2_tcti_device(int log_level) _dlopen_loader_;
 
 /* tpm2_unseal() returns a bunch of different errors for various flavours of PCR issues, let's group them.
  * Kept outside the HAVE_TPM2 guard as callers switch on these errnos even in builds without TPM2. Note that
@@ -143,9 +145,10 @@ int tpm2_pcr_values_to_mask(const Tpm2PCRValue *pcr_values, size_t n_pcr_values,
 int tpm2_pcr_values_from_string(const char *arg, Tpm2PCRValue **ret_pcr_values, size_t *ret_n_pcr_values);
 int tpm2_pcr_values_hash_count(const Tpm2PCRValue *pcr_values, size_t n_pcr_values, size_t *ret_count);
 int tpm2_tpml_pcr_selection_from_pcr_values(const Tpm2PCRValue *pcr_values, size_t n_pcr_values, TPML_PCR_SELECTION *ret_selection, TPM2B_DIGEST **ret_values, size_t *ret_n_values);
+int tpm2_pcr_values_to_digests_for_selection(const TPML_PCR_SELECTION *selection, const Tpm2PCRValue *pcr_values, size_t n_pcr_values, TPM2B_DIGEST **ret_values, size_t *ret_n_values);
 
 int tpm2_make_encryption_session(Tpm2Context *c, const Tpm2Handle *primary, const Tpm2Handle *bind_key, Tpm2Handle **ret_session);
-int tpm2_make_exclusive_audit_session(Tpm2Context *c, Tpm2Handle **ret_session);
+int tpm2_make_exclusive_audit_session(Tpm2Context *c, TPMI_ALG_HASH hash, Tpm2Handle **ret_session);
 
 int tpm2_create_primary(Tpm2Context *c, const Tpm2Handle *session, ESYS_TR hierarchy, const TPM2B_PUBLIC *template, const TPM2B_SENSITIVE_CREATE *sensitive, TPM2B_PUBLIC **ret_public, Tpm2Handle **ret_handle);
 int tpm2_create(Tpm2Context *c, const Tpm2Handle *parent, const Tpm2Handle *session, const TPMT_PUBLIC *template, const TPMS_SENSITIVE_CREATE *sensitive, TPM2B_PUBLIC **ret_public, TPM2B_PRIVATE **ret_private);
@@ -240,11 +243,9 @@ static inline int tpm2_digest_buffer(TPMI_ALG_HASH alg, TPM2B_DIGEST *digest, co
 }
 int tpm2_digest_many_digests(TPMI_ALG_HASH alg, TPM2B_DIGEST *digest, const TPM2B_DIGEST data[], size_t n_data, bool extend);
 static inline int tpm2_digest_rehash(TPMI_ALG_HASH alg, TPM2B_DIGEST *digest) {
-        return tpm2_digest_many(alg, digest, NULL, 0, true);
+        return tpm2_digest_many(alg, digest, /* data= */ NULL, /* n_data= */ 0, /* extend= */ true);
 }
-static inline int tpm2_digest_init(TPMI_ALG_HASH alg, TPM2B_DIGEST *digest) {
-        return tpm2_digest_many(alg, digest, NULL, 0, false);
-}
+int tpm2_digest_init(TPMI_ALG_HASH alg, TPM2B_DIGEST *digest);
 
 typedef struct Tpm2VendorInfo {
         uint32_t level;
@@ -263,6 +264,9 @@ typedef struct Tpm2VendorInfo {
 
 int tpm2_vendor_info_to_modalias(const Tpm2VendorInfo *info, char **ret);
 int tpm2_get_vendor_info(Tpm2Context *c, Tpm2VendorInfo *ret);
+
+int tpm2_get_capability_property(Tpm2Context *c, const Tpm2Handle *audit_session, TPM2_PT property, uint32_t *ret);
+int tpm2_get_capability_auth_policy(Tpm2Context *c, const Tpm2Handle *audit_session, TPM2_HANDLE handle, TPMT_HA *ret);
 
 void tpm2_log_debug_tpml_pcr_selection(const TPML_PCR_SELECTION *l, const char *msg);
 void tpm2_log_debug_pcr_value(const Tpm2PCRValue *pcr_value, const char *msg);
@@ -346,6 +350,33 @@ int tpm2_policy_authorize_nv(Tpm2Context *c, const Tpm2Handle *session, const Tp
  * moved while the policy was submitted, i.e. if something extended a PCR in the meantime. That's transient,
  * callers are supposed to restart the policy session and try again. */
 int tpm2_policy_pcr(Tpm2Context *c, const Tpm2Handle *session, const TPML_PCR_SELECTION *pcr_selection, TPM2B_DIGEST **ret_policy_digest);
+
+/* TPM2_PolicyOR() accepts at most TPM2_POLICY_OR_MAX_BRANCHES branches (the TPM's TPML_DIGEST is fixed at 8
+ * elements). To support more alternatives the PolicyOR helpers nest ORs into a balanced tree with that
+ * fanout. TPM2_POLICY_OR_MAX_DEPTH caps the nesting depth, and hence the number of alternatives per PCR at
+ * TPM2_POLICY_OR_MAX_BRANCHES^TPM2_POLICY_OR_MAX_DEPTH = 8^5 = 32768. The cap ensures unsealing never needs
+ * an unbounded number of TPM round trips. */
+#define TPM2_POLICY_OR_MAX_BRANCHES 8U
+#define TPM2_POLICY_OR_MAX_DEPTH 5U
+
+/* TPM2_PolicyOR() has a single parameter, pHashList. When the TPM rejects the command it does so with
+ * TPM_RC_VALUE on that parameter: a format-one code with TPM_RC_P set and the 1-based parameter number in N.
+ * Classify those fields explicitly instead of masking N away the way we do for other commands: TPM_RC_S
+ * shares bit 11 with the top bit of N, so masking N away hides the session bit too and would turn a
+ * session-related (or otherwise unrelated) TPM_RC_VALUE into a bogus "no branch matched". */
+static inline bool TPM2_RC_IS_POLICY_OR_NO_MATCH(TSS2_RC rc) {
+        if (!(rc & TPM2_RC_P)) /* A handle- or session-related error, or not parameter-related at all */
+                return false;
+        if (rc & TPM2_RC_S) /* Session-related, hence not about pHashList */
+                return false;
+        if ((rc & ~(TPM2_RC_N_MASK | TPM2_RC_P)) != TPM2_RC_VALUE)
+                return false;
+
+        /* N is the parameter number, i.e. 1 for PolicyOR's only parameter. TPMs that leave it at 0 are
+         * tolerated. */
+        return ((rc & TPM2_RC_N_MASK) >> 8) <= 1;
+}
+
 int tpm2_policy_or(Tpm2Context *c, const Tpm2Handle *session, const TPM2B_DIGEST *branches, size_t n_branches, TPM2B_DIGEST **ret_policy_digest);
 int tpm2_policy_super_pcr(Tpm2Context *c, const Tpm2Handle *session, const Tpm2PCRPrediction *prediction, uint16_t algorithm);
 int tpm2_policy_signed_hmac_sha256(Tpm2Context *c, const Tpm2Handle *session, const Tpm2Handle *hmac_key_handle, const struct iovec *hmac_key, TPM2B_DIGEST **ret_policy_digest);
@@ -388,8 +419,18 @@ typedef enum Tpm2EKTemplateProfile {
         _TPM2_EK_TEMPLATE_INVALID = -EINVAL,
 } Tpm2EKTemplateProfile;
 
+const char* tpm2_ek_template_profile_to_string(Tpm2EKTemplateProfile i) _const_;
+Tpm2EKTemplateProfile tpm2_ek_template_profile_from_string(const char *s) _pure_;
+
 void tpm2_get_default_ek_template(Tpm2EKTemplateProfile profile, TPMT_PUBLIC *ret_template);
 int tpm2_get_ek_template(Tpm2Context *c, const Tpm2Handle *session, Tpm2EKTemplateProfile profile, TPMT_PUBLIC *ret_template);
+
+#if HAVE_OPENSSL
+int tpm2_read_ek_cert(Tpm2Context *c, const Tpm2Handle *session, Tpm2EKTemplateProfile profile, X509 **ret_cert);
+int tpm2_check_ek_matches_cert(const TPM2B_PUBLIC *public, const X509 *cert);
+int tpm2_check_ek_matches_profile_cert(Tpm2Context *c, const Tpm2Handle *session, Tpm2EKTemplateProfile profile, const TPM2B_PUBLIC *public);
+int tpm2_check_ek_is_default_primary(Tpm2EKTemplateProfile profile, const TPM2B_PUBLIC *public, const TPM2B_NAME *name, const TPM2B_NAME *qname);
+#endif
 
 int tpm2_get_ek(Tpm2Context *c, const Tpm2Handle *session, TPM2B_PUBLIC **ret_public, TPM2B_NAME **ret_name, TPM2B_NAME **ret_qname, Tpm2Handle **ret_handle);
 int tpm2_get_or_create_ek(Tpm2Context *c, const Tpm2Handle *session, TPM2B_PUBLIC **ret_public, TPM2B_NAME **ret_name, TPM2B_NAME **ret_qname, Tpm2Handle **ret_handle);
@@ -430,13 +471,18 @@ int tpm2_hmac_key_from_pin(Tpm2Context *c, const Tpm2Handle *session, const TPM2
 int tpm2_tpmt_signature_to_pem(const TPMT_SIGNATURE *signature, char **ret);
 int tpm2_tpmt_public_to_pem(const TPMT_PUBLIC *public, char **ret);
 
+const char* tpm2_hash_alg_to_string_tss2(TPMI_ALG_HASH alg);
 int tpm2_tpmt_signature_to_json(const TPMT_SIGNATURE *signature, sd_json_variant **ret);
 int tpm2_attest_info_to_json(const TPMT_SIG_SCHEME *scheme, const TPMS_ATTEST *attest, sd_json_variant **ret);
 int tpm2_tpmt_public_to_json(const TPMT_PUBLIC *public, sd_json_variant **ret);
 int tpm2_tpms_nv_public_to_json(const TPMS_NV_PUBLIC *nv_public, sd_json_variant **ret);
+int tpm2_pcr_value_to_json(const Tpm2PCRValue *pcr_value, sd_json_variant **ret);
+int tpm2_tpms_tagged_property_to_json(const TPMS_TAGGED_PROPERTY *property, sd_json_variant **ret);
+int tpm2_tpms_tagged_policy_to_json(const TPMS_TAGGED_POLICY *policy, sd_json_variant **ret);
 
 int tpm2_quote(Tpm2Context *c, const Tpm2Handle *sign_session, const Tpm2Handle *audit_session, const Tpm2Handle *sign_key, const TPM2B_DATA *qualifying_data, const TPML_PCR_SELECTION *pcr_select, TPMS_ATTEST **ret_quoted, TPMT_SIGNATURE **ret_signature);
 int tpm2_nv_certify(Tpm2Context *c, const Tpm2Handle *sign_session, const Tpm2Handle *auth_session, const Tpm2Handle *audit_session, const Tpm2Handle *sign_key, const TPMS_NV_PUBLIC *nv_public, const Tpm2Handle *nv_handle, const TPM2B_DATA *qualifying_data, TPMS_ATTEST **ret_certify_info, TPMT_SIGNATURE **ret_signature);
+int tpm2_certify(Tpm2Context *c, const Tpm2Handle *object_session, const Tpm2Handle *sign_session, const Tpm2Handle *audit_session, const Tpm2Handle *object, const Tpm2Handle *sign_key, const TPM2B_DATA *qualifying_data, TPMS_ATTEST **ret_certify_info, TPMT_SIGNATURE **ret_signature);
 int tpm2_get_session_audit_digest(Tpm2Context *c, const Tpm2Handle *eh_session, const Tpm2Handle *sign_session, const Tpm2Handle *audit_session, const Tpm2Handle *sign_key, const TPM2B_DATA *qualifying_data, TPMS_ATTEST **ret_audit_info, TPMT_SIGNATURE **ret_signature);
 
 /* The tpm2-tss library has many structs that are simply a combination of an array (or object) and
@@ -520,8 +566,12 @@ int tpm2_find_device_auto(char **ret);
 int tpm2_make_pcr_json_array(uint32_t pcr_mask, sd_json_variant **ret);
 int tpm2_parse_pcr_json_array(sd_json_variant *v, uint32_t *ret);
 
-int tpm2_make_luks2_json(int keyslot, uint32_t hash_pcr_mask, uint16_t pcr_bank, const struct iovec *pubkey, const char *pubkey_policy_ref, uint32_t pubkey_pcr_mask, uint16_t primary_alg, const struct iovec blobs[], size_t n_blobs, const struct iovec policy_hash[], size_t n_policy_hash, const struct iovec *salt, const struct iovec *srk, const struct iovec *pcrlock_nv, TPM2Flags flags, const Argon2IdParameters *argon2id_params, sd_json_variant **ret);
-int tpm2_parse_luks2_json(sd_json_variant *v, int *ret_keyslot, uint32_t *ret_hash_pcr_mask, uint16_t *ret_pcr_bank, struct iovec *ret_pubkey, char **ret_pubkey_policy_ref, uint32_t *ret_pubkey_pcr_mask, uint16_t *ret_primary_alg, struct iovec **ret_blobs, size_t *ret_n_blobs, struct iovec **ret_policy_hash, size_t *ret_n_policy_hash, struct iovec *ret_salt, struct iovec *ret_srk, struct iovec *ret_pcrlock_nv, TPM2Flags *ret_flags, Argon2IdParameters *ret_argon2id_params);
+int tpm2_make_luks2_json(int keyslot, uint32_t hash_pcr_mask, uint16_t pcr_bank, const struct iovec *pubkey, const char *pubkey_policy_ref, uint32_t pubkey_pcr_mask, uint16_t primary_alg, const struct iovec blobs[], size_t n_blobs, const struct iovec policy_hash[], size_t n_policy_hash, const struct iovec *salt, const struct iovec *srk, const struct iovec *pcrlock_nv, TPM2Flags flags, const Argon2IdParameters *argon2id_params, const struct iovec *fido2_cid, const struct iovec *fido2_public_key, const char *fido2_public_key_algorithm, const struct iovec *fido2_public_key_tag, Fido2EnrollFlags fido2_flags, sd_json_variant **ret);
+int tpm2_parse_luks2_json(sd_json_variant *v, int *ret_keyslot, uint32_t *ret_hash_pcr_mask, uint16_t *ret_pcr_bank, struct iovec *ret_pubkey, char **ret_pubkey_policy_ref, uint32_t *ret_pubkey_pcr_mask, uint16_t *ret_primary_alg, struct iovec **ret_blobs, size_t *ret_n_blobs, struct iovec **ret_policy_hash, size_t *ret_n_policy_hash, struct iovec *ret_salt, struct iovec *ret_srk, struct iovec *ret_pcrlock_nv, TPM2Flags *ret_flags, Argon2IdParameters *ret_argon2id_params, struct iovec *ret_fido2_cid, char **ret_fido2_rp_id, struct iovec *ret_fido2_public_key, char **ret_fido2_public_key_algorithm, struct iovec *ret_fido2_public_key_tag, Fido2EnrollFlags *ret_fido2_flags);
+
+int tpm2_fido2_derive_salt(const struct iovec *secret, struct iovec *ret);
+int tpm2_fido2_calculate_public_key_tag(const struct iovec *secret, const char *public_key_algorithm, const struct iovec *public_key, struct iovec *ret);
+int tpm2_fido2_verify_public_key_tag(const struct iovec *secret, const char *public_key_algorithm, const struct iovec *public_key, const struct iovec *tag);
 
 /* Before v258 we used to bind to PCR 7 by default at various places if no explicit PCR mask was set. With
  * v258 we stopped doing that (since the SecureBoot DB is as much subject to regular updates by tools such as
@@ -583,6 +633,8 @@ typedef struct systemd_tpm2_plugin_params {
         const char *device;
         const char *signature_path;
         const char *pcrlock_path;
+        const char *fido2_device;
+        const char *fido2_rp;
 } systemd_tpm2_plugin_params;
 
 typedef enum Tpm2Support {
@@ -649,15 +701,23 @@ enum {
 
 DECLARE_STRING_TABLE_LOOKUP(tpm2_pcr_index, int);
 
-/* The first and last NV index handle that is not registered to any company, as per TCG's "Registry of
- * Reserved TPM 2.0 Handles and Localities", section 2.2.2. */
-#define TPM2_NV_INDEX_UNASSIGNED_FIRST UINT32_C(0x01800000)
-#define TPM2_NV_INDEX_UNASSIGNED_LAST  UINT32_C(0x01BFFFFF)
+/* The first and last NV index handle that is delegated to the systemd project by the UAPI.19 Linux TPM NV
+ * Index Registry, which in turn manages the range assigned to the Linux community by TCG's "Registry of
+ * Reserved TPM 2.0 Handles and Localities", section 2.2. See docs/TPM2_NVINDEX_ASSIGNMENTS.md. */
+#define TPM2_NV_INDEX_SYSTEMD_FIRST UINT32_C(0x01D10200)
+#define TPM2_NV_INDEX_SYSTEMD_LAST  UINT32_C(0x01D10224)
 
 #if HAVE_TPM2
 /* Verify that the above is indeed a subset of the general NV Index range */
-assert_cc(TPM2_NV_INDEX_UNASSIGNED_FIRST >= TPM2_NV_INDEX_FIRST);
-assert_cc(TPM2_NV_INDEX_UNASSIGNED_LAST <= TPM2_NV_INDEX_LAST);
+assert_cc(TPM2_NV_INDEX_SYSTEMD_FIRST >= TPM2_NV_INDEX_FIRST);
+assert_cc(TPM2_NV_INDEX_SYSTEMD_LAST  <= TPM2_NV_INDEX_LAST);
 #endif
+
+/* A subrange at the end of the above we use to store pcrlock policies in */
+#define TPM2_NV_INDEX_PCRLOCK_FIRST UINT32_C(0x01D1020D)
+#define TPM2_NV_INDEX_PCRLOCK_LAST  UINT32_C(0x01D10224)
+
+assert_cc(TPM2_NV_INDEX_PCRLOCK_FIRST >= TPM2_NV_INDEX_SYSTEMD_FIRST);
+assert_cc(TPM2_NV_INDEX_PCRLOCK_LAST  <= TPM2_NV_INDEX_SYSTEMD_LAST);
 
 bool tpm2_nvpcr_name_is_valid(const char *name);

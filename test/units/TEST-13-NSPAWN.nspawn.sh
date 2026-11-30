@@ -70,7 +70,7 @@ mkdir -p /var/lib/machines
 mount --bind "$(mktemp --tmpdir=/var/tmp -d)" /var/lib/machines
 
 testcase_sanity() {
-    local template root image uuid tmpdir
+    local template root image uuid tmpdir output
 
     tmpdir="$(mktemp -d)"
     template="$(mktemp -d /tmp/nspawn-template.XXX)"
@@ -86,6 +86,14 @@ testcase_sanity() {
 
     systemd-nspawn --help --no-pager
     systemd-nspawn --version
+
+    # Explicit invalid container-side veth names must be rejected instead of
+    # silently replaced with the host-side name.
+    if output=$(SYSTEMD_LOG_TARGET=console systemd-nspawn --network-veth-extra=host0:bad/name --directory=/nonexistent 2>&1); then
+        echo >&2 "invalid --network-veth-extra= container interface name was accepted"
+        return 1
+    fi
+    assert_in "Failed to parse --network-veth-extra= parameter" "$output"
 
     # --template=
     root="$(mktemp -u -d /var/lib/machines/TEST-13-NSPAWN.sanity.XXX)"
@@ -115,12 +123,14 @@ testcase_sanity() {
     systemd-nspawn --register=no \
                    --directory="$root" \
                    --volatile \
+                   --restrict-address-families=unix,inet \
                    bash -xec 'test -e /usr/has-usr; touch /usr/read-only && exit 1; touch /nope'
     test ! -e "$root/nope"
     test ! -e "$root/usr/read-only"
     systemd-nspawn --register=no \
                    --directory="$root" \
                    --volatile=yes \
+                   --restrict-address-families='unix inet' \
                    bash -xec 'test -e /usr/has-usr; touch /usr/read-only && exit 1; touch /nope'
     test ! -e "$root/nope"
     test ! -e "$root/usr/read-only"
@@ -128,6 +138,7 @@ testcase_sanity() {
     systemd-nspawn --register=no \
                    --directory="$root" \
                    --volatile=state \
+                   --restrict-address-families=unix,inet,inet6 \
                    bash -xec 'test -e /usr/has-usr; mountpoint /var; touch /read-only && exit 1; touch /var/nope'
     test ! -e "$root/read-only"
     test ! -e "$root/var/nope"
@@ -294,6 +305,27 @@ EOF
                    --tmpfs=/var:rw,nosuid,noexec \
                    bash -xec 'touch /var/nope'
     test ! -e "$root/var/nope"
+    # --tmpfs with --private-users and uid/gid options
+    systemd-nspawn --register=no \
+                   --directory="$root" \
+                   --private-users=pick \
+                   --tmpfs=/test:rw,nosuid,noexec,uid=1000,gid=1000 \
+                   bash -xec '[[ "$(stat -c %u /test)" == 1000 ]] && [[ "$(stat -c %g /test)" == 1000 ]]'
+    systemd-nspawn --register=no \
+                   --directory="$root" \
+                   --private-users=pick \
+                   --tmpfs=/test:rw,nosuid,noexec,uid=1000 \
+                   bash -xec '[[ "$(stat -c %u:%g /test)" == "1000:0" ]]'
+    systemd-nspawn --register=no \
+                   --directory="$root" \
+                   --private-users=pick \
+                   --tmpfs=/test:rw,nosuid,noexec,gid=1000 \
+                   bash -xec '[[ "$(stat -c %u:%g /test)" == "0:1000" ]]'
+    (! systemd-nspawn --register=no \
+                      --directory="$root" \
+                      --private-users=65536:1 \
+                      --tmpfs=/test:rw,nosuid,noexec,uid=1 \
+                      true)
     # --overlay=
     systemd-nspawn --register=no \
                    --directory="$root" \
@@ -397,6 +429,31 @@ EOF
     (! systemd-nspawn --volatile="")
     (! systemd-nspawn --volatile=-1)
     (! systemd-nspawn --rlimit==)
+}
+
+testcase_restrict_address_families() {
+    local root
+
+    root="$(mktemp -u -d /var/lib/machines/TEST-13-NSPAWN.restrict-af.XXX)"
+    create_dummy_container "$root"
+
+    # ip(8) needs an AF_NETLINK socket, so it must fail when netlink is not allowed...
+    (! systemd-nspawn --register=no --directory="$root" --restrict-address-families=unix,inet ip link show lo)
+    (! systemd-nspawn --register=no --directory="$root" --restrict-address-families='AF_UNIX AF_INET' ip link show lo)
+    (! systemd-nspawn --register=no --directory="$root" --restrict-address-families=~netlink ip link show lo)
+    (! systemd-nspawn --register=no --directory="$root" --restrict-address-families=none ip link show lo)
+    # ...and work when it is, however the list is spelled.
+    systemd-nspawn --register=no --directory="$root" --restrict-address-families=unix,inet,netlink ip link show lo
+    systemd-nspawn --register=no --directory="$root" --restrict-address-families='unix inet AF_NETLINK' ip link show lo
+    systemd-nspawn --register=no --directory="$root" --restrict-address-families=~packet ip link show lo
+    systemd-nspawn --register=no --directory="$root" --restrict-address-families=none true
+    # Repeated options are combined.
+    systemd-nspawn --register=no --directory="$root" \
+                   --restrict-address-families=unix,inet \
+                   --restrict-address-families=netlink \
+                   ip link show lo
+
+    rm -fr "$root"
 }
 
 testcase_check_default_inaccessible_paths() {
@@ -610,6 +667,119 @@ EOF
     done
 
     rm -fr "$root" "/run/systemd/nspawn/$container.nspawn"
+}
+
+testcase_nspawn_settings_credentials() {
+    local root container
+
+    mkdir -p /run/systemd/nspawn
+    root="$(mktemp -d /var/lib/machines/TEST-13-NSPAWN.nspawn-settings-credentials.XXX)"
+    container="$(basename "$root")"
+    create_dummy_container "$root"
+    rm -f "/etc/systemd/nspawn/$container.nspawn"
+    echo "foo bar" >/tmp/cred.path
+    rm -f /tmp/cred.missing
+
+    # Settings files in /run/systemd/nspawn/ are trusted, hence may load credentials from the host
+    cat >"/run/systemd/nspawn/$container.nspawn" <<EOF
+[Exec]
+SetCredential=cred.reset:nope
+SetCredential=
+LoadCredential=cred.load-reset:/tmp/cred.path
+LoadCredential=
+SetCredential=cred.set:hello world
+SetCredential=cred.escaped:a\\nb
+SetCredential=cred.replaced:old
+SetCredential=cred.replaced:new
+LoadCredential=cred.path:/tmp/cred.missing
+LoadCredential=cred.path:/tmp/cred.path
+LoadCredential=cred.load-wins:/tmp/cred.path
+SetCredential=cred.load-wins:fallback
+SetCredential=cred.fallback:fallback
+LoadCredential=cred.fallback:/tmp/cred.missing
+LoadCredential=cred.inherited:svc.cred
+LoadCredential=cred.inherited-missing:svc.missing
+LoadCredential=cred.inherited-fallback:svc.missing
+SetCredential=cred.inherited-fallback:fallback
+SetCredential=cred.no-separator
+LoadCredential=cred.no-separator
+SetCredential=cred/invalid:value
+LoadCredential=cred/invalid:/tmp/cred.path
+LoadCredential=cred.relative:tmp/cred.path
+LoadCredential=cred.unnormalized:/tmp/../tmp/cred.path
+
+[Files]
+${COVERAGE_BUILD_DIR:+"Bind=$COVERAGE_BUILD_DIR"}
+EOF
+    cat >"$root/creds.sh" <<\EOF
+#!/usr/bin/env bash
+set -ex
+
+[[ "$CREDENTIALS_DIRECTORY" == /run/host/credentials ]]
+[[ "$(</run/host/credentials/cred.set)" == "hello world" ]]
+[[ "$(</run/host/credentials/cred.escaped)" == $'a\nb' ]]
+[[ "$(</run/host/credentials/cred.replaced)" == new ]]
+[[ "$(</run/host/credentials/cred.path)" == "foo bar" ]]
+[[ "$(</run/host/credentials/cred.load-wins)" == "foo bar" ]]
+[[ "$(</run/host/credentials/cred.fallback)" == fallback ]]
+[[ ! -e /run/host/credentials/cred.reset ]]
+[[ ! -e /run/host/credentials/cred.load-reset ]]
+# Invalid assignments are ignored
+[[ ! -e /run/host/credentials/cred.no-separator ]]
+[[ ! -e /run/host/credentials/cred.relative ]]
+[[ ! -e /run/host/credentials/cred.unnormalized ]]
+[[ ! -e /run/host/credentials/cred ]]
+if [[ -n "${EXPECTED_INHERITED:-}" ]]; then
+    [[ "$(</run/host/credentials/cred.inherited)" == "$EXPECTED_INHERITED" ]]
+else
+    [[ ! -e /run/host/credentials/cred.inherited ]]
+fi
+EOF
+    # A credential to be inherited from systemd-nspawn is skipped if it wasn't passed to it...
+    systemd-nspawn --register=no --directory="$root" bash /creds.sh
+
+    # ... and passed on if it was
+    systemd-run --wait \
+                -p SetCredential=svc.cred:from-service \
+                systemd-nspawn --register=no \
+                               --directory="$root" \
+                               --setenv=EXPECTED_INHERITED=from-service \
+                               bash /creds.sh
+
+    # Credentials on the command line take precedence over all credential settings
+    systemd-nspawn --register=no \
+                   --directory="$root" \
+                   --set-credential=cred.cmdline:yes \
+                   bash -xec 'test -e /run/host/credentials/cred.cmdline; test ! -e /run/host/credentials/cred.set'
+
+    # ... unless --settings=override is used, in which case the settings replace the command line ones
+    systemd-nspawn --register=no \
+                   --directory="$root" \
+                   --settings=override \
+                   --set-credential=cred.set:cmdline \
+                   --set-credential=cred.cmdline:yes \
+                   bash -xec '[[ "$(</run/host/credentials/cred.set)" == "hello world" ]]; test ! -e /run/host/credentials/cred.cmdline'
+
+    # A settings file next to the image isn't trusted, so it may not load credentials from the host, and
+    # SetCredential= is used instead. Bind= is ignored in untrusted files too, hence pass the coverage
+    # directory on the command line.
+    mv "/run/systemd/nspawn/$container.nspawn" "/var/lib/machines/$container.nspawn"
+    systemd-nspawn --register=no \
+                   --directory="$root" \
+                   ${COVERAGE_BUILD_DIR:+--bind="$COVERAGE_BUILD_DIR"} \
+                   bash -xec '[[ "$(</run/host/credentials/cred.load-wins)" == fallback ]]; test ! -e /run/host/credentials/cred.path'
+
+    # A missing credential file is fatal if there is no fallback
+    cat >"/run/systemd/nspawn/$container.nspawn" <<EOF
+[Exec]
+LoadCredential=cred.missing:/tmp/cred.missing
+
+[Files]
+${COVERAGE_BUILD_DIR:+"Bind=$COVERAGE_BUILD_DIR"}
+EOF
+    (! systemd-nspawn --register=no --directory="$root" true)
+
+    rm -fr "$root" "/run/systemd/nspawn/$container.nspawn" "/var/lib/machines/$container.nspawn" /tmp/cred.path
 }
 
 bind_user_cleanup() {
@@ -975,6 +1145,74 @@ testcase_notification_socket() {
     rm -fr "$root"
 }
 
+testcase_fdstore_wipe() {
+    local root commands n_fds names unit=test-nspawn-fdstore-wipe.service
+
+    if ! dummy_container_has /usr/bin/test-fdstore; then
+        echo "test-fdstore is not available in the container template, skipping the test..."
+        return 0
+    fi
+
+    root="$(mktemp -d /var/lib/machines/TEST-13-NSPAWN.fdstore_wipe.XXX)"
+    create_dummy_container "$root"
+
+    cat >"$root/entrypoint.sh" <<'EOF'
+#!/usr/bin/env bash
+set -e
+exec /usr/bin/test-fdstore store
+EOF
+    chmod +x "$root/entrypoint.sh"
+
+    # FD-store wipes must work without access to either manager bus.
+    systemd-run --unit="$unit" -p Type=notify -p NotifyAccess=all -p KillMode=mixed \
+        -p StartLimitIntervalSec=0 \
+        -p 'InaccessiblePaths=-/run/dbus -/run/systemd/private' \
+        -p Delegate=yes -p DelegateSubgroup=supervisor \
+        -p FileDescriptorStoreMax=4 -p FileDescriptorStorePreserve=yes \
+        -p 'ExecReload=/bin/sh -c "exec systemd-notify --fd=3 --fdname=nspawn-only 3</dev/null"' \
+        systemd-nspawn --register=no --keep-unit --directory="$root" \
+        --notify-ready=yes --kill-signal=SIGTERM /entrypoint.sh
+    timeout 30s bash -c \
+        'until [[ "$(systemctl show "$1" -P NFileDescriptorStore)" -eq 2 ]]; do sleep 0.5; done' _ "$unit"
+
+    systemctl reload "$unit"
+    assert_eq "$(systemctl show "$unit" -P NFileDescriptorStore)" 3
+
+    for commands in "check wipe=missing*" "check wipe=" "check wipe=1" "check wipe=test-fd-" \
+                    "check wipe=test-fd-[[:alpha:]]" "check wipe=test-fd-[a]" "wipe=test-fd-?" "store wipe=test-fd-[a-z]" \
+                    "store wipe=*" "wipe"; do
+        case "$commands" in
+            "check wipe=missing*"|"check wipe="|"check wipe=1"|"check wipe=test-fd-"|"check wipe=test-fd-[[:alpha:]]")
+                n_fds=3
+                names='["nspawn-only", "payload-test-fd-a", "payload-test-fd-b"]'
+                ;;
+            "check wipe=test-fd-[a]")
+                n_fds=2
+                names='["nspawn-only", "payload-test-fd-b"]'
+                ;;
+            *)
+                n_fds=1
+                names='["nspawn-only"]'
+                ;;
+        esac
+
+        cat >"$root/entrypoint.sh" <<EOF
+#!/usr/bin/env bash
+set -ef
+exec /usr/bin/test-fdstore $commands
+EOF
+        systemctl restart "$unit"
+        timeout 30s bash -c \
+            'until [[ "$(systemctl show "$1" -P NFileDescriptorStore)" -eq "$2" ]]; do sleep 0.5; done' _ "$unit" "$n_fds"
+        systemd-analyze fdstore "$unit" --json=short | jq -e --argjson names "$names" '[.[].fdname] | sort == $names'
+        systemctl is-active --quiet "$unit"
+    done
+
+    systemctl stop "$unit"
+    systemctl clean "$unit" --what=fdstore
+    rm -fr "$root"
+}
+
 testcase_socket_activation() {
     # Verify that the socket activation environment variables are properly propagated into the
     # container, i.e. that $LISTEN_FDNAMES survives, and that $LISTEN_PID refers to the process that
@@ -982,8 +1220,14 @@ testcase_socket_activation() {
     # https://github.com/systemd/systemd/issues/43764
     local root entrypoint socket1 socket2 nspawn
 
+    if ! dummy_container_has /usr/bin/test-fdstore; then
+        echo "test-fdstore is not available in the container template, skipping the test..."
+        return 0
+    fi
+
     root="$(mktemp -d /var/lib/machines/TEST-13-NSPAWN.socket-activation.XXX)"
     create_dummy_container "$root"
+
     entrypoint="$root/entrypoint.sh"
     socket1="/run/TEST-13-NSPAWN-socket-activation-1.sock"
     socket2="/run/TEST-13-NSPAWN-socket-activation-2.sock"
@@ -1643,6 +1887,16 @@ testcase_unpriv_dir() {
 
     assert_eq "$(run0 --pipe -u testuser systemd-nspawn --pipe --register=no -D "$root" --private-users=managed --private-network bash -c 'echo foobar')" "foobar"
     assert_eq "$(run0 --pipe -u testuser systemd-nspawn --pipe --register=no -D "$root" --private-network bash -c 'echo foobar')" "foobar"
+
+    # The OS tree checks must also work if the foreign-owned root directory isn't accessible to the
+    # unprivileged user, both for /usr/ (non-boot) and os-release (--boot)
+    chmod 0700 "$root"
+    assert_eq "$(run0 --pipe -u testuser systemd-nspawn --pipe --register=no -D "$root" --private-network bash -c 'echo foobar')" "foobar"
+    run0 --pipe -u testuser systemd-nspawn --pipe --register=no -D "$root" --private-network --boot
+    rm -f "$root/etc/os-release" "$root/usr/lib/os-release"
+    (! run0 --pipe -u testuser systemd-nspawn --pipe --register=no -D "$root" --private-network --boot)
+    run0 --pipe -u testuser --setenv=SYSTEMD_NSPAWN_CHECK_OS_RELEASE=0 \
+        systemd-nspawn --pipe --register=no -D "$root" --private-network --boot
     chown root:root "$root/.."
 
     rm -rf "$root"

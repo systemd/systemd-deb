@@ -16,6 +16,7 @@
 
 extern DLSYM_PROTOTYPE(mnt_free_iter);
 extern DLSYM_PROTOTYPE(mnt_free_table);
+extern DLSYM_PROTOTYPE(mnt_fs_get_devno);
 extern DLSYM_PROTOTYPE(mnt_fs_get_fs_options);
 extern DLSYM_PROTOTYPE(mnt_fs_get_fstype);
 extern DLSYM_PROTOTYPE(mnt_fs_get_id);
@@ -68,7 +69,7 @@ static inline int libmount_parse_with_utab(
                 struct libmnt_table **ret_table,
                 struct libmnt_iter **ret_iter) {
 
-        return libmount_parse_full(NULL, NULL, MNT_ITER_FORWARD, ret_table, ret_iter);
+        return libmount_parse_full(/* path= */ NULL, /* source= */ NULL, MNT_ITER_FORWARD, ret_table, ret_iter);
 }
 
 int libmount_parse_fstab(struct libmnt_table **ret_table, struct libmnt_iter **ret_iter);

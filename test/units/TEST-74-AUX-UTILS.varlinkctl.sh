@@ -36,6 +36,9 @@ varlinkctl introspect -j /run/systemd/journal/io.systemd.journal | jq --seq .
 
 varlinkctl introspect /run/systemd/journal/io.systemd.journal io.systemd.Journal
 varlinkctl introspect -j /run/systemd/journal/io.systemd.journal io.systemd.Journal | jq .
+# The JSON rendering carries the interface name and keeps methods, not only the raw reply.
+varlinkctl introspect -j /run/systemd/journal/io.systemd.journal io.systemd.Journal |
+    jq -e '.name == "io.systemd.Journal" and any(.symbols[]; .kind == "method")'
 
 varlinkctl list-registry
 varlinkctl list-registry -j | jq .
@@ -218,16 +221,8 @@ varlinkctl info /run/systemd/io.systemd.Manager
 varlinkctl introspect /run/systemd/io.systemd.Manager io.systemd.Manager
 varlinkctl call /run/systemd/io.systemd.Manager io.systemd.Manager.Describe '{}'
 varlinkctl call /run/systemd/io.systemd.Manager io.systemd.Manager.Reload '{}'
-# This will disconnect and fail, as the manager reexec and drops connections
-varlinkctl call /run/systemd/io.systemd.Manager io.systemd.Manager.Reexecute '{}' ||:
-# Wait for the manager to finish re-exec before proceeding — the user manager
-# tests below use systemd-run which requires a functional PID 1.
-for _ in {1..10}; do
-    if systemctl is-system-running 2>/dev/null | grep -E 'running|degraded' >/dev/null; then
-        break
-    fi
-    sleep 1
-done
+# The connection is passed across reexecution, and the reply is sent once the manager is back
+varlinkctl call /run/systemd/io.systemd.Manager io.systemd.Manager.Reexecute '{}'
 
 # test io.systemd.Manager in user manager
 testuser_uid=$(id -u testuser)
@@ -405,6 +400,56 @@ wait "$CALL_PID"
 kill "$SERVE_PID" 2>/dev/null || true
 wait "$SERVE_PID" 2>/dev/null || true
 rm -f "$SERVE_SOCKET" "$TTY_INPUT" "$TTY_OUTPUT"
+
+# Test 3: --polkit-action=: root passes without a polkit round trip, an unprivileged user is denied
+# because no policy grants the (nonexistent) action.
+chmod 755 "$(dirname "$SERVE_SOCKET")"
+SERVE_PID=$(systemd-notify --fork -- \
+                           systemd-socket-activate -l "$SERVE_SOCKET" -- \
+                                   varlinkctl serve --polkit-action=io.systemd.test.serve io.systemd.test.Reverse rev)
+chmod 666 "$SERVE_SOCKET"
+result="$(echo "hello world" | varlinkctl call --upgrade "unix:$SERVE_SOCKET" io.systemd.test.Reverse '{}')"
+echo "$result" | grep "dlrow olleh" >/dev/null
+result="$( (! echo "hello world" | run0 -u testuser varlinkctl call --upgrade "unix:$SERVE_SOCKET" io.systemd.test.Reverse '{}' 2>&1) )"
+echo "$result" | grep "PermissionDenied" >/dev/null
+(! echo "$result" | grep "dlrow olleh" >/dev/null)
+# --polkit-action= is rejected for verbs other than serve (introspect would otherwise succeed here)
+varlinkctl introspect "unix:$SERVE_SOCKET" io.systemd.test >/dev/null
+(! varlinkctl introspect --polkit-action=io.systemd.test.serve "unix:$SERVE_SOCKET" io.systemd.test)
+kill "$SERVE_PID" 2>/dev/null || true
+wait "$SERVE_PID" 2>/dev/null || true
+
+# Test 4: --polkit-action= with an action that a polkit rule grants to testuser: the unprivileged client
+# is authorized asynchronously (polkit reply, re-dispatch) and the connection is upgraded. Polkit only
+# evaluates registered action IDs, so borrow one from hostnamed; the rule is scoped to testuser.
+# Varlink polkit checks only send a pidfd subject, which needs kernel >= 6.5 and polkit >= 124.
+if [[ -f /usr/share/dbus-1/system-services/org.freedesktop.PolicyKit1.service ]] &&
+   [[ -f /usr/share/polkit-1/actions/org.freedesktop.hostname1.policy ]] &&
+   systemd-analyze compare-versions "$(uname -r)" ge 6.5 &&
+   systemd-analyze compare-versions "$(pkcheck --version | awk '{print $3}')" ge 124; then
+    POLKIT_TEST_ACTION=org.freedesktop.hostname1.get-hardware-serial
+    mkdir -p /etc/polkit-1/rules.d
+    cat >/etc/polkit-1/rules.d/varlinkctl-serve-test.rules <<EOF
+polkit.addRule(function(action, subject) {
+    if (action.id == "$POLKIT_TEST_ACTION" && subject.user == "testuser") {
+        return polkit.Result.YES;
+    }
+});
+EOF
+    systemctl try-reload-or-restart polkit.service
+
+    SERVE_PID=$(systemd-notify --fork -- \
+                               systemd-socket-activate -l "$SERVE_SOCKET" -- \
+                                       varlinkctl serve --polkit-action="$POLKIT_TEST_ACTION" io.systemd.test.Reverse rev)
+    chmod 666 "$SERVE_SOCKET"
+    result="$(echo "hello world" | run0 -u testuser varlinkctl call --upgrade "unix:$SERVE_SOCKET" io.systemd.test.Reverse '{}')"
+    echo "$result" | grep "dlrow olleh" >/dev/null
+    kill "$SERVE_PID" 2>/dev/null || true
+    wait "$SERVE_PID" 2>/dev/null || true
+
+    rm -f /etc/polkit-1/rules.d/varlinkctl-serve-test.rules
+    systemctl try-reload-or-restart polkit.service
+fi
 
 # Verify consistent handling of omitted/null/empty parameters
 check_output_is_empty_object() {

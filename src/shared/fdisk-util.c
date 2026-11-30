@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
 #include "fdisk-util.h"
+#include "fs-util.h"
 #include "log.h"
 
 #if HAVE_LIBFDISK
@@ -67,6 +68,7 @@ DLSYM_PROTOTYPE(fdisk_ref_partition) = NULL;
 DLSYM_PROTOTYPE(fdisk_save_user_sector_size) = NULL;
 DLSYM_PROTOTYPE(fdisk_set_ask) = NULL;
 DLSYM_PROTOTYPE(fdisk_set_disklabel_id) = NULL;
+DLSYM_PROTOTYPE(fdisk_set_first_lba) = NULL;
 DLSYM_PROTOTYPE(fdisk_set_partition) = NULL;
 DLSYM_PROTOTYPE(fdisk_table_get_nents) = NULL;
 DLSYM_PROTOTYPE(fdisk_table_get_partition) = NULL;
@@ -140,6 +142,7 @@ int dlopen_fdisk(int log_level) {
                         DLSYM_ARG(fdisk_save_user_sector_size),
                         DLSYM_ARG(fdisk_set_ask),
                         DLSYM_ARG(fdisk_set_disklabel_id),
+                        DLSYM_ARG(fdisk_set_first_lba),
                         DLSYM_ARG(fdisk_set_partition),
                         DLSYM_ARG(fdisk_table_get_nents),
                         DLSYM_ARG(fdisk_table_get_partition),
@@ -170,9 +173,9 @@ int fdisk_new_context_at(
         assert(ret);
 
         if (!isempty(path)) {
-                fd = openat(dir_fd, path, (read_only ? O_RDONLY : O_RDWR)|O_CLOEXEC);
+                fd = xopenat(dir_fd, path, (read_only ? O_RDONLY : O_RDWR));
                 if (fd < 0)
-                        return -errno;
+                        return fd;
 
                 dir_fd = fd;
         }
@@ -218,21 +221,20 @@ int fdisk_get_disklabel_id_as_id128(struct fdisk_context *c, sd_id128_t *ret) {
 }
 
 static int disklabel_id_ask_cb(struct fdisk_context *c, struct fdisk_ask *ask, void *data) {
-        _cleanup_free_ char *ids = NULL;
+        const sd_id128_t *id128p = ASSERT_PTR(data);
         int r;
 
         assert(ask);
-        assert(data);
 
         /* The only question libfdisk asks from fdisk_set_disklabel_id() is the new UUID string */
         if (sym_fdisk_ask_get_type(ask) != FDISK_ASKTYPE_STRING)
                 return -EINVAL;
 
-        ids = new(char, SD_ID128_UUID_STRING_MAX);
+        _cleanup_free_ char *ids = new(char, SD_ID128_UUID_STRING_MAX);
         if (!ids)
                 return -ENOMEM;
 
-        r = sym_fdisk_ask_string_set_result(ask, sd_id128_to_uuid_string(*(sd_id128_t*) data, ids));
+        r = sym_fdisk_ask_string_set_result(ask, sd_id128_to_uuid_string(*id128p, ids));
         if (r < 0)
                 return r;
 

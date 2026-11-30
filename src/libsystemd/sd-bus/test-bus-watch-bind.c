@@ -22,14 +22,14 @@
 static int method_foobar(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
         log_info("Got Foobar() call.");
 
-        ASSERT_OK(sd_event_exit(sd_bus_get_event(sd_bus_message_get_bus(m)), 0));
-        return sd_bus_reply_method_return(m, NULL);
+        ASSERT_OK(sd_event_exit(sd_bus_get_event(sd_bus_message_get_bus(m)), /* code= */ 0));
+        return sd_bus_reply_method_return(m, /* types= */ NULL);
 }
 
 static int method_exit(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
         log_info("Got Exit() call");
 
-        ASSERT_OK(sd_bus_reply_method_return(m, NULL));
+        ASSERT_OK(sd_bus_reply_method_return(m, /* types= */ NULL));
         /* Simulate D-Bus going away to test the bus_exit_now() path with exit_on_disconnect set */
         bus_enter_closing(sd_bus_message_get_bus(m), EXIT_FAILURE);
         return 0;
@@ -99,7 +99,7 @@ static int server(void *userdata) {
 
                 ASSERT_OK(sd_event_new(&event));
 
-                ASSERT_OK(bus_fd = sd_fiber_accept(fd, NULL, NULL, SOCK_NONBLOCK|SOCK_CLOEXEC));
+                ASSERT_OK(bus_fd = sd_fiber_accept(fd, /* addr= */ NULL, /* addrlen= */ NULL, SOCK_NONBLOCK|SOCK_CLOEXEC));
 
                 log_debug("Accepted server connection");
 
@@ -110,9 +110,9 @@ static int server(void *userdata) {
                 ASSERT_OK(sd_bus_set_server(bus, true, id));
                 /* ASSERT_OK(sd_bus_set_anonymous(bus, true)); */
 
-                ASSERT_OK(sd_bus_attach_event(bus, event, 0));
+                ASSERT_OK(sd_bus_attach_event(bus, event, /* priority= */ 0));
 
-                ASSERT_OK(sd_bus_add_object_vtable(bus, NULL, "/foo", "foo.TestInterface", vtable, NULL));
+                ASSERT_OK(sd_bus_add_object_vtable(bus, /* ret_slot= */ NULL, "/foo", "foo.TestInterface", vtable, /* userdata= */ NULL));
 
                 ASSERT_OK(sd_bus_start(bus));
 
@@ -144,7 +144,7 @@ static int client1(void *userdata) {
         ASSERT_OK(sd_bus_set_watch_bind(bus, true));
         ASSERT_OK(sd_bus_start(bus));
 
-        ASSERT_OK(sd_bus_call_method(bus, "foo.bar", "/foo", "foo.TestInterface", "Foobar", &error, NULL, NULL));
+        ASSERT_OK(sd_bus_call_method(bus, "foo.bar", "/foo", "foo.TestInterface", "Foobar", &error, /* ret_reply= */ NULL, /* types= */ NULL));
 
         log_debug("Client1 done");
 
@@ -163,13 +163,13 @@ static int client2(void *userdata) {
         t = strjoina("unix:path=", path);
         ASSERT_OK(sd_bus_set_address(bus, t));
         ASSERT_OK(sd_bus_set_watch_bind(bus, true));
-        ASSERT_OK(sd_bus_attach_event(bus, sd_fiber_get_event(), 0));
+        ASSERT_OK(sd_bus_attach_event(bus, sd_fiber_get_event(), /* priority= */ 0));
         ASSERT_OK(sd_bus_start(bus));
 
         _cleanup_(sd_bus_message_unrefp) sd_bus_message *m = NULL;
-        ASSERT_OK(sd_bus_call_method(bus, "foo.bar", "/foo", "foo.TestInterface", "Foobar", NULL, &m, NULL));
+        ASSERT_OK(sd_bus_call_method(bus, "foo.bar", "/foo", "foo.TestInterface", "Foobar", /* reterr_error= */ NULL, &m, /* types= */ NULL));
 
-        ASSERT_OK_ZERO(sd_bus_message_is_method_error(m, NULL));
+        ASSERT_OK_ZERO(sd_bus_message_is_method_error(m, /* name= */ NULL));
         log_debug("Client2 done");
 
         return 0;
@@ -189,6 +189,8 @@ static int request_exit(void *userdata) {
         /* Wait for all client fibers to complete before requesting exit */
         ASSERT_OK(sd_fiber_await(args->client1));
         ASSERT_OK(sd_fiber_await(args->client2));
+        ASSERT_OK(sd_future_result(args->client1));
+        ASSERT_OK(sd_future_result(args->client2));
 
         ASSERT_OK(sd_bus_new(&bus));
 
@@ -198,39 +200,35 @@ static int request_exit(void *userdata) {
         ASSERT_OK(sd_bus_set_description(bus, "request-exit"));
         ASSERT_OK(sd_bus_start(bus));
 
-        ASSERT_OK(sd_bus_call_method(bus, "foo.bar", "/foo", "foo.TestInterface", "Exit", NULL, NULL, NULL));
+        ASSERT_OK(sd_bus_call_method(bus, "foo.bar", "/foo", "foo.TestInterface", "Exit", /* reterr_error= */ NULL, /* ret_reply= */ NULL, /* types= */ NULL));
 
         return 0;
 }
 
-int main(int argc, char *argv[]) {
+TEST(watch_bind) {
         _cleanup_(rm_rf_physical_and_freep) char *d = NULL;
         _cleanup_(sd_event_unrefp) sd_event *e = NULL;
         _cleanup_(sd_future_unrefp) sd_future *f_server = NULL, *f_client1 = NULL, *f_client2 = NULL, *f_exit = NULL;
         char *path;
 
-        test_setup_logging(LOG_DEBUG);
-
-        /* We use /dev/shm here rather than /tmp, since some weird distros might set up /tmp as some weird fs that
-         * doesn't support inotify properly. */
-        ASSERT_OK(mkdtemp_malloc("/dev/shm/systemd-watch-bind-XXXXXX", &d));
+        ASSERT_OK(mkdtemp_malloc("/tmp/systemd-watch-bind-XXXXXX", &d));
 
         path = strjoina(d, "/this/is/a/socket");
 
         ASSERT_OK(sd_event_new(&e));
         ASSERT_OK(sd_event_set_exit_on_idle(e, true));
 
-        ASSERT_OK(sd_fiber_new(e, "server", server, path, /* destroy= */ NULL, &f_server));
+        ASSERT_OK(sd_fiber_new(e, "server", server, path, &f_server));
 
-        ASSERT_OK(sd_fiber_new(e, "client-1", client1, path, /* destroy= */ NULL, &f_client1));
-        ASSERT_OK(sd_fiber_new(e, "client-2", client2, path, /* destroy= */ NULL, &f_client2));
+        ASSERT_OK(sd_fiber_new(e, "client-1", client1, path, &f_client1));
+        ASSERT_OK(sd_fiber_new(e, "client-2", client2, path, &f_client2));
 
         RequestExitArgs args = {
                 .path = path,
                 .client1 = f_client1,
                 .client2 = f_client2,
         };
-        ASSERT_OK(sd_fiber_new(e, "request-exit", request_exit, &args, /* destroy= */ NULL, &f_exit));
+        ASSERT_OK(sd_fiber_new(e, "request-exit", request_exit, &args, &f_exit));
 
         ASSERT_OK(sd_event_loop(e));
 
@@ -238,6 +236,6 @@ int main(int argc, char *argv[]) {
         ASSERT_OK(sd_future_result(f_client2));
         ASSERT_OK(sd_future_result(f_exit));
         ASSERT_OK(sd_future_result(f_server));
-
-        return EXIT_SUCCESS;
 }
+
+DEFINE_TEST_MAIN(LOG_DEBUG);

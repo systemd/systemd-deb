@@ -4,6 +4,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "sd-daemon.h"
 #include "sd-json.h"
 #include "sd-varlink.h"
 
@@ -43,12 +44,16 @@
 #include "prompt-util.h"
 #include "string-table.h"
 #include "strv.h"
+#include "sysinstall-auto-device.h"
 #include "terminal-util.h"
+#include "time-util.h"
 #include "varlink-io.systemd.SysInstall.h"
 #include "varlink-util.h"
 #include "verbs.h"
 
 static char *arg_node = NULL;
+static bool arg_device_auto = false;
+static usec_t arg_device_auto_timeout = 30 * USEC_PER_SEC;
 static bool arg_welcome = true;
 static int arg_erase = -1;            /* tri-state */
 static bool arg_confirm = true;
@@ -74,7 +79,7 @@ COMMAND(
         "systemd-sysinstall\0",
         "Install the OS to another block device.",
         .argspec = "[DEVICE]\0",
-        .man_pages = "systemd-sysinstall(8)\0",
+        .man_page = "systemd-sysinstall(8)",
 );
 
 typedef enum ProgressPhase {
@@ -178,6 +183,18 @@ static int parse_argv(int argc, char *argv[]) {
 
                 OPTION_COMMON_VERSION:
                         return version();
+
+                OPTION_LONG("device-auto", NULL, "Automatically pick the target disk, once exactly one candidate is present and the device list settled"):
+                        arg_device_auto = true;
+                        break;
+
+                OPTION_LONG("device-auto-timeout", "SECS", "How long the list of candidate disks must remain unchanged before a disk is picked"):
+                        r = parse_sec(opts.arg, &arg_device_auto_timeout);
+                        if (r < 0)
+                                return log_error_errno(r, "Failed to parse --device-auto-timeout= parameter: %s", opts.arg);
+                        if (arg_device_auto_timeout == USEC_INFINITY)
+                                return log_error_errno(SYNTHETIC_ERRNO(EINVAL), "--device-auto-timeout= cannot be infinite, refusing.");
+                        break;
 
                 OPTION_LONG("welcome", "no", "Disable the welcome text"):
                         r = parse_boolean_argument("--welcome=", opts.arg, &arg_welcome);
@@ -285,6 +302,9 @@ static int parse_argv(int argc, char *argv[]) {
         if (strv_length(args) > 1)
                 return log_error_errno(SYNTHETIC_ERRNO(EINVAL), "Too many arguments.");
         if (!strv_isempty(args)) {
+                if (arg_device_auto)
+                        return log_error_errno(SYNTHETIC_ERRNO(EINVAL), "Cannot combine --device-auto with an explicitly specified device, refusing.");
+
                 arg_node = strdup(args[0]);
                 if (!arg_node)
                         return log_oom();
@@ -345,7 +365,7 @@ static int connect_to_repart(sd_varlink **link) {
         if (*link) {
                 /* Reset the time-out to default here, since we are reusing the connection, but might enqueue
                  * a different operation */
-                r = sd_varlink_set_relative_timeout(*link, 0);
+                r = sd_varlink_set_relative_timeout(*link, /* timeout= */ 0);
                 if (r < 0)
                         return r;
 
@@ -674,9 +694,9 @@ static int sysinstall_context_invoke_repart_run(SysInstallContext *context) {
                         return log_error_errno(r, "Failed to wait for varlink connection events: %m");
         }
 
-        sd_varlink_set_userdata(context->repart_link, NULL);
+        sd_varlink_set_userdata(context->repart_link, /* userdata= */ NULL);
 
-        r = sd_varlink_bind_reply(context->repart_link, NULL);
+        r = sd_varlink_bind_reply(context->repart_link, /* reply= */ NULL);
         if (r < 0)
                 return log_error_errno(r, "Failed to unbind repart reply callback: %m");
 
@@ -1130,7 +1150,7 @@ static int find_current_kernel(
                         /* dir_fd= */ partition_fd,
                         image,
                         CHASE_PROHIBIT_SYMLINKS|CHASE_MUST_BE_REGULAR,
-                        O_RDONLY|O_CLOEXEC,
+                        O_RDONLY,
                         &resolved);
         if (fd < 0)
                 return log_error_errno(fd, "Failed to find EFI binary '%s' on partition '%s': %m", image, partition_path);
@@ -1477,8 +1497,8 @@ static const ImagePolicy image_policy = {
         .n_policies = 4,
         .policies = {
                 /* We mount / and /usr/ so that we can get access to /etc/machine-id and /etc/kernel/ */
-                { PARTITION_ROOT,     PARTITION_POLICY_VERITY|PARTITION_POLICY_SIGNED|PARTITION_POLICY_UNPROTECTED|PARTITION_POLICY_ABSENT },
-                { PARTITION_USR,      PARTITION_POLICY_VERITY|PARTITION_POLICY_SIGNED|PARTITION_POLICY_UNPROTECTED|PARTITION_POLICY_ABSENT },
+                { PARTITION_ROOT,     PARTITION_POLICY_VERITY|PARTITION_POLICY_SIGNED|PARTITION_POLICY_UNPROTECTED|PARTITION_POLICY_ENCRYPTED|PARTITION_POLICY_ENCRYPTEDWITHINTEGRITY|PARTITION_POLICY_ABSENT },
+                { PARTITION_USR,      PARTITION_POLICY_VERITY|PARTITION_POLICY_SIGNED|PARTITION_POLICY_UNPROTECTED|PARTITION_POLICY_ENCRYPTED|PARTITION_POLICY_ENCRYPTEDWITHINTEGRITY|PARTITION_POLICY_ABSENT },
                 { PARTITION_ESP,      PARTITION_POLICY_UNPROTECTED|PARTITION_POLICY_ABSENT },
                 { PARTITION_XBOOTLDR, PARTITION_POLICY_UNPROTECTED|PARTITION_POLICY_ABSENT },
         },
@@ -1549,7 +1569,7 @@ static int sysinstall_context_settle_kernel_image(SysInstallContext *context,
                 if (r == O_DIRECTORY)
                         return log_error_errno(SYNTHETIC_ERRNO(EISDIR), "Kernel path '%s' refers to directory, must be regular file, refusing.", kernel_image);
 
-                kernel_fd = xopenat_full(XAT_FDROOT, kernel_image, O_RDONLY|O_CLOEXEC, XO_REGULAR, MODE_INVALID);
+                kernel_fd = xopenat_full(XAT_FDROOT, kernel_image, O_RDONLY, XO_REGULAR, MODE_INVALID);
                 if (kernel_fd < 0)
                         return log_error_errno(kernel_fd, "Failed to open kernel image '%s': %m", kernel_image);
 
@@ -1571,7 +1591,7 @@ static int sysinstall_context_run(SysInstallContext *context) {
 
         assert(context);
 
-        (void) sysinstall_context_notify(context, PROGRESS_ENCRYPT_CREDENTIALS, NULL, UINT_MAX);
+        (void) sysinstall_context_notify(context, PROGRESS_ENCRYPT_CREDENTIALS, /* object= */ NULL, UINT_MAX);
 
         _cleanup_(sd_varlink_flush_close_unrefp) sd_varlink *creds_link = NULL;
         _cleanup_strv_free_ char **encrypted_credentials = NULL;
@@ -1579,7 +1599,7 @@ static int sysinstall_context_run(SysInstallContext *context) {
         if (r < 0)
                 return r;
 
-        (void) sysinstall_context_notify(context, PROGRESS_INSTALL_PARTITIONS, NULL, UINT_MAX);
+        (void) sysinstall_context_notify(context, PROGRESS_INSTALL_PARTITIONS, /* object= */ NULL, UINT_MAX);
 
         /* Do the main part of the installation */
 
@@ -1587,12 +1607,12 @@ static int sysinstall_context_run(SysInstallContext *context) {
         if (r < 0)
                 return r;
 
-        (void) sysinstall_context_notify(context, PROGRESS_MOUNT_PARTITIONS, NULL, UINT_MAX);
+        (void) sysinstall_context_notify(context, PROGRESS_MOUNT_PARTITIONS, /* object= */ NULL, UINT_MAX);
 
         _cleanup_(loop_device_unrefp) LoopDevice *loop_device = NULL;
         _cleanup_(umount_and_freep) char *root_dir = NULL;
         _cleanup_close_ int root_fd = -EBADF;
-        r = mount_image_privately_interactively(
+        r = mount_image_privately_full(
                         context->node,
                         &image_policy,
                         DISSECT_IMAGE_REQUIRE_ROOT |
@@ -1604,26 +1624,28 @@ static int sysinstall_context_run(SysInstallContext *context) {
                         DISSECT_IMAGE_USR_NO_ROOT |
                         DISSECT_IMAGE_ADD_PARTITION_DEVICES |
                         DISSECT_IMAGE_PIN_PARTITION_DEVICES,
+                        /* passphrase= */ "",
+                        /* ask_password_flags= */ ASK_PASSWORD_HEADLESS,
                         &root_dir,
                         &root_fd,
                         &loop_device);
         if (r < 0)
                 return log_error_errno(r, "Failed to mount new image: %m");
 
-        (void) sysinstall_context_notify(context, PROGRESS_INSTALL_KERNEL, NULL, UINT_MAX);
+        (void) sysinstall_context_notify(context, PROGRESS_INSTALL_KERNEL, /* object= */ NULL, UINT_MAX);
 
         _cleanup_(sd_varlink_flush_close_unrefp) sd_varlink *bootctl_link = NULL;
         r = invoke_bootctl_link(&bootctl_link, root_dir, root_fd, context->kernel_filename, context->kernel_fd, encrypted_credentials);
         if (r < 0)
                 return r;
 
-        (void) sysinstall_context_notify(context, PROGRESS_INSTALL_BOOTLOADER, NULL, UINT_MAX);
+        (void) sysinstall_context_notify(context, PROGRESS_INSTALL_BOOTLOADER, /* object= */ NULL, UINT_MAX);
 
         r = invoke_bootctl_install(&bootctl_link, context->touch_variables, root_dir, root_fd);
         if (r < 0)
                 return r;
 
-        (void) sysinstall_context_notify(context, PROGRESS_UNMOUNT_PARTITIONS, NULL, UINT_MAX);
+        (void) sysinstall_context_notify(context, PROGRESS_UNMOUNT_PARTITIONS, /* object= */ NULL, UINT_MAX);
 
         root_fd = safe_close(root_fd);
         r = umount_recursive(root_dir, /* flags= */ 0);
@@ -1681,7 +1703,7 @@ static void vl_on_disconnect(sd_varlink_server *server, sd_varlink *link, void *
         assert(server);
         assert(link);
 
-        list_candidate_devices_context_free(sd_varlink_set_userdata(link, NULL));
+        list_candidate_devices_context_free(sd_varlink_set_userdata(link, /* userdata= */ NULL));
 }
 
 typedef struct DevicesResponse {
@@ -1714,9 +1736,9 @@ static int fetch_candidate_devices_reply(
 
         if (error_id) {
                 if (streq(error_id, "io.systemd.Repart.NoCandidateDevices"))
-                        return sd_varlink_error(context->link, "io.systemd.SysInstall.NoCandidateDevices", NULL);
+                        return sd_varlink_error(context->link, "io.systemd.SysInstall.NoCandidateDevices", /* parameters= */ NULL);
 
-                return sd_varlink_error(context->link, error_id, NULL);
+                return sd_varlink_error(context->link, error_id, /* parameters= */ NULL);
         }
 
         static const sd_json_dispatch_field dispatch_table[] = {
@@ -2038,7 +2060,7 @@ static int vl_method_run(
         if (r < 0)
                 return r;
 
-        return sd_varlink_reply(link, NULL);
+        return sd_varlink_reply(link, /* parameters= */ NULL);
 }
 
 static int vl_server(void) {
@@ -2050,7 +2072,7 @@ static int vl_server(void) {
 
         r = varlink_server_new(
                         &varlink_server,
-                        0,
+                        /* flags= */ 0,
                         /* userdata= */ &polkit_registry);
         if (r < 0)
                 return log_error_errno(r, "Failed to allocate Varlink server: %m");
@@ -2089,6 +2111,7 @@ static int run(int argc, char *argv[]) {
         LIBCRYPTO_NOTE(suggested);
         LIBCRYPTSETUP_NOTE(suggested);
         LIBMOUNT_NOTE(recommended);
+        TPM2_NOTE(suggested);
 
         setlocale(LC_ALL, "");
 
@@ -2130,6 +2153,18 @@ static int run(int argc, char *argv[]) {
         _cleanup_(sd_varlink_flush_close_unrefp) sd_varlink *repart_link = NULL;
         if (arg_node) {
                 r = print_welcome(&mute_console_link);
+                if (r < 0)
+                        return r;
+
+                r = validate_run(&repart_link, arg_node);
+                if (r < 0)
+                        return r;
+        } else if (arg_device_auto) {
+                r = print_welcome(&mute_console_link);
+                if (r < 0)
+                        return r;
+
+                r = sysinstall_auto_pick_block_device(arg_device_auto_timeout, &arg_node);
                 if (r < 0)
                         return r;
 
@@ -2207,6 +2242,10 @@ static int run(int argc, char *argv[]) {
                 return r;
 
         putchar('\n');
+
+        /* All questions asked, we are about to begin the installation. Let the service manager know (it's
+         * fine if we sent READY=1 before already, e.g. from the device auto-pick logic). */
+        (void) sd_notify(/* unset_environment= */ false, "READY=1");
 
         r = sysinstall_context_run(&context);
         if (r < 0)

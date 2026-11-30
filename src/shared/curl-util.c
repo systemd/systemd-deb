@@ -246,7 +246,7 @@ static int curl_glue_on_timer(sd_event_source *s, uint64_t usec, void *userdata)
 
         assert(s);
 
-        if (sym_curl_multi_socket_action(g->curl, CURL_SOCKET_TIMEOUT, 0, &k) != CURLM_OK)
+        if (sym_curl_multi_socket_action(g->curl, CURL_SOCKET_TIMEOUT, /* ev_bitmask= */ 0, &k) != CURLM_OK)
                 return log_debug_errno(SYNTHETIC_ERRNO(EINVAL),
                                        "Failed to propagate timeout.");
 
@@ -341,6 +341,12 @@ static CurlGlue* curl_glue_free(CurlGlue *g) {
 }
 
 DEFINE_TRIVIAL_REF_UNREF_FUNC(CurlGlue, curl_glue, curl_glue_free);
+
+sd_event* curl_glue_get_event(CurlGlue *g) {
+        assert(g);
+
+        return g->event;
+}
 
 int curl_glue_new(CurlGlue **glue, sd_event *event) {
         _cleanup_(curl_glue_unrefp) CurlGlue *g = NULL;
@@ -514,7 +520,7 @@ struct curl_slist *curl_slist_new(const char *first, ...) {
         if (!first)
                 return NULL;
 
-        l = sym_curl_slist_append(NULL, first);
+        l = sym_curl_slist_append(/* list= */ NULL, first);
         if (!l)
                 return NULL;
 
@@ -579,7 +585,7 @@ int curl_parse_http_time(const char *t, usec_t *ret) {
         assert(t);
         assert(ret);
 
-        time_t v = sym_curl_getdate(t, NULL);
+        time_t v = sym_curl_getdate(t, /* unused= */ NULL);
         if (v == (time_t) -1)
                 return -EINVAL;
 

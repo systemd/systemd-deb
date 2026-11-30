@@ -29,6 +29,7 @@
 #include "fd-util.h"
 #include "fileio.h"
 #include "format-ifname.h"
+#include "fs-util.h"
 #include "hash-funcs.h"
 #include "hashmap.h"
 #include "imds-util.h"
@@ -144,7 +145,7 @@ COMMAND(
         "systemd-imdsd\0",
         "Low-level IMDS data acquisition.",
         .argspec = "KEY\0",
-        .man_pages = "systemd-imdsd@.service(8)\0",
+        .man_page = "systemd-imdsd@.service(8)",
 );
 
 typedef struct Context Context;
@@ -342,7 +343,7 @@ static int context_fail_full(Context *c, int r, const char *varlink_error) {
         /* If we are running in Varlink mode, return the error on the connection */
         if (c->current_link) {
                 if (varlink_error)
-                        (void) sd_varlink_error(c->current_link, varlink_error, NULL);
+                        (void) sd_varlink_error(c->current_link, varlink_error, /* parameters= */ NULL);
                 else
                         (void) sd_varlink_error_errno(c->current_link, r);
         } else
@@ -374,7 +375,7 @@ static void context_success(Context *c) {
                 if (r < 0)
                         context_log_errno(c, LOG_WARNING, r, "Failed to reply to Varlink call, ignoring: %m");
         } else
-                sd_event_exit(c->event, 0);
+                sd_event_exit(c->event, /* code= */ 0);
 
         context_reset_full(c);
 }
@@ -464,9 +465,9 @@ static int context_save_ifname(Context *c) {
         if (!d)
                 return 0;
 
-        _cleanup_close_ int dirfd = open(d, O_PATH|O_CLOEXEC);
+        _cleanup_close_ int dirfd = xopenat(AT_FDCWD, d, O_PATH);
         if (dirfd < 0)
-                return context_log_errno(c, LOG_ERR, errno, "Failed to open runtime directory: %m");
+                return context_log_errno(c, LOG_ERR, dirfd, "Failed to open runtime directory: %m");
 
         _cleanup_free_ char *ifname = NULL;
         r = rtnl_get_ifname_full(&c->rtnl, c->ifindex, &ifname, /* ret_altnames= */ NULL);
@@ -549,10 +550,10 @@ static CacheResult context_process_cache(Context *c) {
 
         c->cache_filename = TAKE_PTR(fn);
 
-        _cleanup_close_ int fd = openat(c->cache_dir_fd, c->cache_filename, O_RDONLY|O_CLOEXEC);
+        _cleanup_close_ int fd = xopenat(c->cache_dir_fd, c->cache_filename, O_RDONLY);
         if (fd < 0) {
-                if (errno != ENOENT)
-                        return context_log_errno(c, LOG_ERR, errno, "Failed to open cache file '%s': %m", c->cache_filename);
+                if (fd != -ENOENT)
+                        return context_log_errno(c, LOG_ERR, fd, "Failed to open cache file '%s': %m", c->cache_filename);
         } else {
                 _cleanup_free_ char *d = NULL;
                 size_t l;
@@ -842,7 +843,7 @@ static int context_validate_token(Context *c) {
         if (r < 0)
                 return context_log_errno(c, LOG_ERR, r, "Failed to convert token into C string: %m");
 
-        if (string_has_cc(t, NULL) ||
+        if (string_has_cc(t, /* ok= */ NULL) ||
             !utf8_is_valid(t))
                 return context_log_errno(c, LOG_ERR, SYNTHETIC_ERRNO(EINVAL), "Token not valid UTF-8 or contains control characters, refusing.");
 
@@ -872,12 +873,12 @@ static int context_save_token(Context *c) {
         if (r < 0)
                 return context_log_errno(c, LOG_ERR, r, "Failed to build token JSON: %m");
 
-        _cleanup_free_ char *t = NULL;
-        r = sd_json_variant_format(j, SD_JSON_FORMAT_NEWLINE, &t);
-        if (r < 0)
-                return context_log_errno(c, LOG_ERR, r, "Failed to format JSON: %m");
-
-        r = write_string_file_at(c->cache_dir_fd, "token", t, WRITE_STRING_FILE_CREATE|WRITE_STRING_FILE_ATOMIC|WRITE_STRING_FILE_MODE_0600);
+        r = json_variant_write_file_at(
+                        c->cache_dir_fd,
+                        "token",
+                        j,
+                        SD_JSON_FORMAT_NEWLINE,
+                        WRITE_STRING_FILE_CREATE|WRITE_STRING_FILE_ATOMIC|WRITE_STRING_FILE_MODE_0600);
         if (r < 0)
                 return context_log_errno(c, LOG_ERR, r, "Failed to write token cache file: %m");
 
@@ -1097,7 +1098,7 @@ static int context_acquire_data(Context *c) {
         if (c->cache_dir_fd >= 0 &&
             c->cache_filename &&
             c->cache_fd < 0) {
-                c->cache_fd = open_tmpfile_linkable_at(c->cache_dir_fd, c->cache_filename, O_WRONLY|O_CLOEXEC, &c->cache_temporary_filename);
+                c->cache_fd = open_tmpfile_linkable_at(c->cache_dir_fd, c->cache_filename, O_WRONLY, &c->cache_temporary_filename);
                 if (c->cache_fd < 0)
                         return context_log_errno(c, LOG_ERR, c->cache_fd, "Failed to create cache file '%s': %m", c->cache_filename);
 
@@ -1366,9 +1367,9 @@ static int context_load_ifname(Context *c) {
         if (!e)
                 return 0;
 
-        _cleanup_close_ int dirfd = open(e, O_PATH|O_CLOEXEC);
+        _cleanup_close_ int dirfd = xopenat(AT_FDCWD, e, O_PATH);
         if (dirfd < 0)
-                return context_log_errno(c, LOG_ERR, errno, "Failed to open runtime directory: %m");
+                return context_log_errno(c, LOG_ERR, dirfd, "Failed to open runtime directory: %m");
 
         _cleanup_free_ char *ifname = NULL;
         r = read_one_line_file_at(dirfd, "ifname", &ifname);
@@ -1604,12 +1605,12 @@ static int context_spawn_children(Context *c) {
         if (r < 0)
                 return r;
 
-        r = sd_netlink_message_set_request_dump(req, true);
+        r = sd_netlink_message_set_request_dump(req, /* dump= */ true);
         if (r < 0)
                 return r;
 
         _cleanup_(sd_netlink_message_unrefp) sd_netlink_message *reply = NULL;
-        r = sd_netlink_call(c->rtnl, req, 0, &reply);
+        r = sd_netlink_call(c->rtnl, req, /* timeout= */ 0, &reply);
         if (r < 0)
                 return r;
 
@@ -1671,7 +1672,7 @@ static int setup_network(void) {
 
         _cleanup_free_ char *t = NULL;
         _cleanup_fclose_ FILE *f = NULL;
-        r = fopen_tmpfile_linkable_at(network_dir_fd, "85-imds-early.network", O_WRONLY|O_CLOEXEC, &t, &f);
+        r = fopen_tmpfile_linkable_at(network_dir_fd, "85-imds-early.network", O_WRONLY, &t, &f);
         if (r < 0)
                 return log_error_errno(r, "Failed to create 85-imds-early.network file: %m");
 
@@ -1847,12 +1848,12 @@ static int setup_address_rrs(void) {
                 return 0;
         }
 
-        _cleanup_free_ char *text = NULL;
-        r = sd_json_variant_format(aj, SD_JSON_FORMAT_NEWLINE, &text);
-        if (r < 0)
-                return log_error_errno(r, "Failed to format JSON text: %m");
-
-        r = write_string_file("/run/systemd/resolve/static.d/imds-endpoint.rr", text, WRITE_STRING_FILE_CREATE|WRITE_STRING_FILE_ATOMIC|WRITE_STRING_FILE_MKDIR_0755);
+        r = json_variant_write_file_at(
+                        AT_FDCWD,
+                        "/run/systemd/resolve/static.d/imds-endpoint.rr",
+                        aj,
+                        SD_JSON_FORMAT_NEWLINE,
+                        WRITE_STRING_FILE_CREATE|WRITE_STRING_FILE_ATOMIC|WRITE_STRING_FILE_MKDIR_0755);
         if (r < 0)
                 return log_error_errno(r, "Failed to write IMDS RR data: %m");
 
@@ -2094,7 +2095,7 @@ static int vl_method_get(sd_varlink *link, sd_json_variant *parameters, sd_varli
         }
 
         if (imds_configured(LOG_DEBUG) < 0)
-                return sd_varlink_error(link, "io.systemd.InstanceMetadata.NotSupported", NULL);
+                return sd_varlink_error(link, "io.systemd.InstanceMetadata.NotSupported", /* parameters= */ NULL);
 
         /* Up to this point we only validated/parsed stuff. Now we actually execute stuff, hence from now on
          * we need to go through context_fail() when failing (context_success() if we succeed early), to
@@ -2176,7 +2177,7 @@ static int vl_method_get_vendor_info(sd_varlink *link, sd_json_variant *paramete
         /* NB! We allow access to this call without Polkit */
 
         if (imds_configured(LOG_DEBUG) < 0)
-                return sd_varlink_error(link, "io.systemd.InstanceMetadata.NotSupported", NULL);
+                return sd_varlink_error(link, "io.systemd.InstanceMetadata.NotSupported", /* parameters= */ NULL);
 
         _cleanup_(sd_json_variant_unrefp) sd_json_variant *wkj = NULL;
         for (ImdsWellKnown i = 0; i < _IMDS_WELL_KNOWN_MAX; i++) {

@@ -57,8 +57,7 @@ dnsmasq_pid_file = '/run/networkd-ci/test-dnsmasq.pid'
 dnsmasq_log_file = '/run/networkd-ci/test-dnsmasq.log'
 dnsmasq_lease_file = '/run/networkd-ci/test-dnsmasq.lease'
 
-isc_dhcpd_pid_file = '/run/networkd-ci/test-isc-dhcpd.pid'
-isc_dhcpd_lease_file = '/run/networkd-ci/test-isc-dhcpd.lease'
+kea_dhcp6_unit = 'networkd-test-kea-dhcp6.service'
 
 radvd_pid_file = '/run/networkd-ci/test-radvd.pid'
 
@@ -941,16 +940,26 @@ def read_dnsmasq_log_file():
         return f.read()
 
 
-def start_isc_dhcpd(conf_file, ipv, interface='veth-peer'):
+def start_kea_dhcp6(conf_file):
+    # kea-dhcp6 does not daemonize, hence run it in a transient unit. The configuration files tell it to
+    # keep leases and the server ID in memory only. The PID file and the lock file for logging cannot be
+    # configured there, hence redirect the former to our directory and disable the latter.
     conf_file_path = os.path.join(networkd_ci_temp_dir, conf_file)
-    isc_dhcpd_command = f'dhcpd {ipv} -cf {conf_file_path} -lf {isc_dhcpd_lease_file} -pf {isc_dhcpd_pid_file} {interface}'  # fmt: skip
-    touch(isc_dhcpd_lease_file)
-    check_output(isc_dhcpd_command)
+    check_output(
+        'systemd-run',
+        f'--unit={kea_dhcp6_unit}',
+        '--service-type=exec',
+        f'--setenv=KEA_PIDFILE_DIR={networkd_ci_temp_dir}',
+        '--setenv=KEA_LOCKFILE_DIR=none',
+        'kea-dhcp6',
+        '-c',
+        conf_file_path,
+    )
 
 
-def stop_isc_dhcpd():
-    stop_by_pid_file(isc_dhcpd_pid_file)
-    rm_f(isc_dhcpd_lease_file)
+def stop_kea_dhcp6():
+    call_quiet(f'systemctl stop {kea_dhcp6_unit}')
+    call_quiet(f'systemctl reset-failed {kea_dhcp6_unit}')
 
 
 def get_dbus_link_path(link):
@@ -1228,7 +1237,7 @@ def setup_common():
 def tear_down_common():
     # 1. stop DHCP/RA servers
     stop_dnsmasq()
-    stop_isc_dhcpd()
+    stop_kea_dhcp6()
     stop_radvd()
 
     # 2. remove modules
@@ -1330,6 +1339,11 @@ class Utilities:
 
     def check_ipv6_sysctl_attr(self, link, attribute, expected):
         self.assertEqual(read_ipv6_sysctl_attr(link, attribute), expected)
+
+    def check_ipv6_force_forwarding(self, link, expected):
+        # The sysctl is available since kernel v6.17.
+        if os.path.exists('/proc/sys/net/ipv6/conf/all/force_forwarding'):
+            self.check_ipv6_sysctl_attr(link, 'force_forwarding', expected)
 
     def check_ipv6_neigh_sysctl_attr(self, link, attribute, expected):
         self.assertEqual(read_ipv6_neigh_sysctl_attr(link, attribute), expected)
@@ -2095,18 +2109,25 @@ class NetworkdNetDevTests(unittest.TestCase, Utilities):
             self.assertIn('fdb_max_learned 4 ', output)
 
     def test_bond(self):
-        copy_network_unit('25-bond.netdev', '25-bond-balanced-tlb.netdev', '25-bond-property.netdev')
+        copy_network_unit(
+            '25-bond.netdev',
+            '25-bond-balanced-tlb.netdev',
+            '25-bond-property.netdev',
+            '25-bond-lacp-passive.netdev',
+        )
         start_networkd()
 
-        self.wait_online('bond99:off', 'bond98:off', 'bond97:off', setup_state='unmanaged')
+        self.wait_online('bond99:off', 'bond98:off', 'bond97:off', 'bond96:off', setup_state='unmanaged')
         self.networkctl_check_unit('bond99', '25-bond')
         self.networkctl_check_unit('bond98', '25-bond-balanced-tlb')
         self.networkctl_check_unit('bond97', '25-bond-property')
+        self.networkctl_check_unit('bond96', '25-bond-lacp-passive')
 
         self.check_link_attr('bond99', 'bonding', 'mode', '802.3ad 4')
         self.check_link_attr('bond99', 'bonding', 'xmit_hash_policy', 'layer3+4 1')
         self.check_link_attr('bond99', 'bonding', 'miimon', '1000')
         self.check_link_attr('bond99', 'bonding', 'lacp_rate', 'fast 1')
+        self.check_link_attr('bond99', 'bonding', 'lacp_active', 'on 1')
         self.check_link_attr('bond99', 'bonding', 'updelay', '2000')
         self.check_link_attr('bond99', 'bonding', 'downdelay', '2000')
         self.check_link_attr('bond99', 'bonding', 'resend_igmp', '4')
@@ -2134,6 +2155,11 @@ class NetworkdNetDevTests(unittest.TestCase, Utilities):
 
         self.check_link_attr('bond97', 'bonding', 'arp_missed_max', '10')
         self.check_link_attr('bond97', 'bonding', 'peer_notif_delay', '300000')
+
+        output = networkctl_status('bond96')
+        print(output)
+
+        self.check_link_attr('bond96', 'bonding', 'lacp_active', 'off 0')
 
     def check_vlan(self, id, flags):
         self.wait_online('test1:degraded', 'vlan99:routable')
@@ -2667,6 +2693,16 @@ ReorderHeader=no
         self.networkctl_check_unit('wg98', '25-wireguard-23-peers', '25-wireguard-23-peers')
         self.networkctl_check_unit('wg97', '25-wireguard-no-peer', '25-wireguard-no-peer')
 
+        # The WireGuard driver disables generating an IPv6LL address every time the interface is brought
+        # up. Check that the address is generated, also after the interface is brought down and up again.
+        ipv6ll = r'inet6 fe80::[0-9a-f:]+/64'
+        self.wait_address('wg97', ipv6ll, scope='link', ipv='-6')
+        self.wait_address('wg98', ipv6ll, scope='link', ipv='-6')
+        check_output('ip link set dev wg97 down')
+        self.wait_address_dropped('wg97', ipv6ll, scope='link', ipv='-6')
+        check_output('ip link set dev wg97 up')
+        self.wait_address('wg97', ipv6ll, scope='link', ipv='-6')
+
         output = check_output('ip -4 address show dev wg99')
         print(output)
         self.assertIn('inet 192.168.124.1/24 scope global wg99', output)
@@ -2799,6 +2835,14 @@ ReorderHeader=no
         )
         networkctl_reload()
         self.wait_online('wg99:routable', 'wg98:routable', 'wg97:carrier')
+
+        # Check that the IPv6LL address is dropped when LinkLocalAddressing=no is set.
+        with open(
+            os.path.join(network_unit_dir, '25-wireguard-no-peer.network'), mode='a', encoding='utf-8'
+        ) as f:
+            f.write('\n[Network]\nLinkLocalAddressing=no\n')
+        networkctl_reload()
+        self.wait_address_dropped('wg97', ipv6ll, scope='link', ipv='-6')
 
     def test_geneve(self):
         copy_network_unit('25-geneve.netdev', '26-netdev-link-local-addressing-yes.network')
@@ -5636,6 +5680,7 @@ class NetworkdNetworkTests(unittest.TestCase, Utilities):
         self.wait_online('dummy98:degraded')
 
         self.check_ipv6_sysctl_attr('dummy98', 'forwarding', '1')
+        self.check_ipv6_force_forwarding('dummy98', '1')
         self.check_ipv6_sysctl_attr('dummy98', 'use_tempaddr', '1')
         self.check_ipv6_sysctl_attr('dummy98', 'dad_transmits', '3')
         self.check_ipv6_sysctl_attr('dummy98', 'hop_limit', '5')
@@ -5653,6 +5698,22 @@ class NetworkdNetworkTests(unittest.TestCase, Utilities):
         self.wait_online('dummy98:degraded')
 
         self.check_ipv6_sysctl_attr('dummy98', 'use_tempaddr', '2')
+
+    def test_sysctl_ipv6_force_forwarding_reset(self):
+        copy_networkd_conf_dropin('25-global-ipv6-forwarding-no.conf')
+        copy_network_unit('25-sysctl.network', '12-dummy.netdev', copy_dropins=False)
+        start_networkd()
+        self.wait_online('dummy98:degraded')
+
+        self.check_ipv6_sysctl_attr('dummy98', 'forwarding', '1')
+        self.check_ipv6_force_forwarding('dummy98', '1')
+
+        copy_network_unit('25-sysctl.network.d/25-ipv6-forwarding-unset.conf')
+        networkctl_reload()
+        self.wait_online('dummy98:degraded')
+
+        self.check_ipv6_sysctl_attr('dummy98', 'forwarding', '0')
+        self.check_ipv6_force_forwarding('dummy98', '0')
 
     def test_sysctl_disable_ipv6(self):
         copy_network_unit('25-sysctl-disable-ipv6.network', '12-dummy.netdev')
@@ -6239,6 +6300,10 @@ class NetworkdNetworkTests(unittest.TestCase, Utilities):
         time.sleep(1)
         output = networkctl_status('test1')
         self.assertIn('State: routable (configuring)', output)
+        self.assertIn('Configuring: static routes are not configured', output)
+        output = networkctl_json('test1')
+        check_json(output)
+        self.assertIn('"ConfiguringReasons":["static_routes"]', output)
 
         # Check if the route which needs nexthop 21 are forgotten.
         output = networkctl_json()
@@ -6249,6 +6314,13 @@ class NetworkdNetworkTests(unittest.TestCase, Utilities):
         # then the route requested by test1 can be configured.
         networkctl_reconfigure('dummy98')
         self.wait_online('test1:routable')
+
+        # Check if the reason is cleared once the interface is configured.
+        output = networkctl_status('test1')
+        self.assertNotIn('Configuring:', output)
+        output = networkctl_json('test1')
+        check_json(output)
+        self.assertNotIn('ConfiguringReasons', output)
 
         # Check if the requested route actually configured.
         output = check_output('ip route show 10.10.11.10')
@@ -7612,6 +7684,7 @@ class NetworkdRATests(unittest.TestCase, Utilities):
 
         # IPv6SendRA=yes implies IPv6Forwarding.
         self.check_ipv6_sysctl_attr('veth-peer', 'forwarding', '1')
+        self.check_ipv6_force_forwarding('veth-peer', '1')
 
         output = resolvectl('dns', 'veth99')
         print(output)
@@ -8566,6 +8639,8 @@ class NetworkdDHCPServerTests(unittest.TestCase, Utilities):
         output = networkctl_status('veth99')
         print(output)
         self.assertIn('Address: 10.1.1.200 (DHCPv4 via 10.1.1.1)', output)
+        self.assertIn('DHCPv4 Client State: bound', output)
+        self.assertRegex(output, r'DHCPv4 Lease Timestamp: \w{3} \d{4}-\d{2}-\d{2}')
         self.assertIn('DHCPv4 Client ID: 12:34:56:78:9a:bc', output)
 
     def test_dhcp_server_static_lease_mac_by_global(self):
@@ -8588,6 +8663,21 @@ class NetworkdDHCPServerTests(unittest.TestCase, Utilities):
         print(output)
         self.assertIn('Address: 10.1.1.200 (DHCPv4 via 10.1.1.1)', output)
         self.assertRegex(output, 'DHCPv4 Client ID: IAID:[0-9a-z]*/DUID')
+
+    def test_dhcp_server_static_lease_client_id(self):
+        copy_network_unit(
+            '25-veth.netdev',
+            '25-dhcp-client-static-lease-client-id.network',
+            '25-dhcp-server-static-lease-client-id.network',
+        )
+        start_networkd()
+        self.wait_online('veth99:routable', 'veth-peer:routable')
+
+        output = networkctl_status('veth99')
+        print(output)
+        self.assertIn('Address: 10.1.1.201 (DHCPv4 via 10.1.1.1)', output)
+        self.assertNotIn('10.1.1.202', output)
+        self.assertIn('DHCPv4 Client ID: IAID:0x12345678/DUID', output)
 
     def test_dhcp_server_static_lease_hostname_simple(self):
         copy_network_unit(
@@ -8797,6 +8887,38 @@ class NetworkdDHCPClientTests(unittest.TestCase, Utilities):
     def tearDown(self):
         tear_down_common()
 
+    def test_dhcp_client_ipv6_use_timezone(self):
+        copy_network_unit(
+            '25-veth.netdev',
+            '25-dhcp-server-veth-peer.network',
+            '25-dhcp-client-ipv6-timezone.network',
+        )
+
+        # Make sure the zone is not already the one the server will emit,
+        # e.g. left over from test_emit_router_timezone.
+        timedatectl('set-timezone', 'UTC')
+
+        start_networkd()
+        self.wait_online('veth-peer:carrier')
+
+        start_dnsmasq(
+            '--dhcp-option=option6:42,Europe/Berlin',
+            ra_mode='ra-stateless',
+        )
+        self.wait_online('veth99:routable', 'veth-peer:routable')
+
+        # The DHCPv6 REPLY for INFORMATION-REQUEST may be received after the
+        # link entered the configured state, and the timezone is applied
+        # through an asynchronous call to timedated. Wait for it.
+        tz = None
+        for _ in range(100):
+            r = run(*timedatectl_cmd, 'show', '--value', '--property', 'Timezone', env=env)
+            tz = r.stdout.rstrip()
+            if tz == 'Europe/Berlin':
+                break
+            time.sleep(0.2)
+        self.assertEqual(tz, 'Europe/Berlin')
+
     def test_dhcp_client_ipv6_only(self):
         copy_network_unit(
             '25-veth.netdev',
@@ -8851,6 +8973,37 @@ class NetworkdDHCPClientTests(unittest.TestCase, Utilities):
 
         # Check json format
         check_json(networkctl_json('veth99'))
+
+        # "networkctl renew" must request the information again.
+        stop_dnsmasq()
+        since = datetime.datetime.now()
+        start_dnsmasq(
+            '--dhcp-option=108,00:00:02:00',
+            '--dhcp-option=option6:dns-server,[2600::ee]',
+            '--dhcp-option=option6:ntp-server,[2600::fe]',
+            ra_mode='ra-stateless',
+        )
+        # The RA from the restarted dnsmasq makes networkd start the DHCPv6 client again, which is refused
+        # within the information refresh time. The information must be requested again even after that.
+        if enable_debug:
+            self.check_networkd_log("veth99: NDISC: Invoking callback for 'router' event.", since=since)
+        networkctl('renew', 'veth99')
+
+        for _ in range(100):
+            output = read_link_state_file('veth99')
+            if 'NTP=2600::fe' in output:
+                break
+            time.sleep(0.2)
+
+        print('## link state file after renew')
+        print(output)
+        self.assertIn('NTP=2600::fe', output)
+        self.assertNotIn('2600::ff', output)
+
+        print('## dnsmasq log after renew')
+        output = read_dnsmasq_log_file()
+        print(output)
+        self.assertIn('DHCPINFORMATION-REQUEST(veth-peer)', output)
 
         # solicit mode
         stop_dnsmasq()
@@ -8984,12 +9137,23 @@ class NetworkdDHCPClientTests(unittest.TestCase, Utilities):
         print(f'DHCPv4 client state = {state}')
         self.assertEqual(state, 'selecting')
 
+        # Also verify the DHCP client states are exposed via the varlink Describe() interface.
+        # This must be checked before starting dnsmasq, as the DHCPv4 client leaves 'selecting'
+        # as soon as it receives an offer.
+        j = json.loads(networkctl_json('veth99'))
+        self.assertEqual(j['DHCPv6Client']['State'], 'stopped')
+        self.assertEqual(j['DHCPv4Client']['State'], 'selecting')
+
         start_dnsmasq('--dhcp-option=108,00:00:02:00')
         self.wait_online('veth99:routable', 'veth-peer:routable')
 
         state = get_dhcp6_client_state('veth99')
         print(f'DHCPv6 client state = {state}')
         self.assertEqual(state, 'bound')
+
+        j = json.loads(networkctl_json('veth99'))
+        self.assertEqual(j['DHCPv6Client']['State'], 'bound')
+        self.assertIn('LeaseTimestampUSec', j['DHCPv6Client']['Lease'])
 
         # DHCPv4 client will stop after an DHCPOFFER message received, so we need to wait for a while.
         for _ in range(100):
@@ -9134,6 +9298,7 @@ class NetworkdDHCPClientTests(unittest.TestCase, Utilities):
 
         print('## json')
         j = json.loads(networkctl_json('veth99'))
+        self.assertEqual(j['DHCPv4Client']['State'], 'bound')
 
         self.assertEqual(len(j['DNS']), 2)
         for i in j['DNS']:
@@ -9280,6 +9445,7 @@ class NetworkdDHCPClientTests(unittest.TestCase, Utilities):
 
         print('## json')
         j = json.loads(networkctl_json('veth99'))
+        self.assertEqual(j['DHCPv4Client']['State'], 'bound')
 
         self.assertEqual(len(j['DNS']), 3)
         for i in j['DNS']:
@@ -9464,6 +9630,41 @@ class NetworkdDHCPClientTests(unittest.TestCase, Utilities):
                 break
         else:
             self.fail('Timed out waiting for DHCPRELEASE in dnsmasq log (on bringing down interface)')
+
+    def setup_veth_ns_server(self):
+        # The REQUEST message on renewal is unicast, hence the server needs to be in another network
+        # namespace, otherwise the message would not be delivered to a local address.
+        check_output('ip netns add ns-server')
+        check_output('ip link add veth99 type veth peer veth-peer')
+        check_output('ip link set veth-peer netns ns-server')
+        check_output('ip netns exec ns-server ip link set veth-peer up')
+        check_output('ip netns exec ns-server ip address add 192.168.5.1/24 dev veth-peer')
+        check_output('ip netns exec ns-server ip address add 2600::1/64 dev veth-peer')
+
+    def test_dhcp_client_renew_nak(self):
+        self.setup_veth_ns_server()
+
+        copy_network_unit('25-dhcp-client-simple-hostname.network')
+        start_dnsmasq(namespace='ns-server', ipv4_range='192.168.5.110,192.168.5.119')
+        start_networkd()
+        self.wait_online('veth99:routable')
+        self.wait_address('veth99', r'inet 192\.168\.5\.11[0-9]/24', ipv='-4')
+
+        # Restart the server with another range and without the lease, so that it refuses the renewal.
+        # It then broadcasts the DHCPNAK (RFC 2131 section 4.1).
+        stop_dnsmasq()
+        start_dnsmasq(namespace='ns-server', ipv4_range='192.168.5.120,192.168.5.129')
+
+        # T2 of the 2 minute lease is about 100 s away. Without noticing the DHCPNAK, the client would
+        # only acquire the new address after that.
+        networkctl('renew', 'veth99')
+        try:
+            self.wait_address('veth99', r'inet 192\.168\.5\.12[0-9]/24', ipv='-4', timeout_sec=30)
+            self.wait_address_dropped('veth99', r'inet 192\.168\.5\.11[0-9]/24', ipv='-4', timeout_sec=10)
+        finally:
+            output = read_dnsmasq_log_file()
+            print(output)
+        self.assertIn('DHCPNAK', output)
 
     def test_dhcp_client_ipv4_dbus_status(self):
         copy_network_unit(
@@ -9775,6 +9976,161 @@ class NetworkdDHCPClientTests(unittest.TestCase, Utilities):
         self.assertNotIn('VendorClassIdentifier=SusantVendorTest', output)
         self.assertNotIn('test-hostname', output)
         self.assertNotIn('26:mtu', output)
+
+    def setup_dhcp_client_send_system_hostname(self, network_unit):
+        self.setup_veth_ns_server()
+
+        copy_network_unit(network_unit)
+
+        self.addCleanup(socket.sethostname, socket.gethostname())
+        socket.sethostname('test-hostname-old')
+
+        start_dnsmasq(namespace='ns-server')
+        start_networkd()
+        self.wait_online('veth99:routable')
+
+        print('## dnsmasq log')
+        output = read_dnsmasq_log_file()
+        print(output)
+        self.assertIn('client provides name: test-hostname-old', output)
+        self.assertNotIn('test-hostname-new', output)
+
+    def test_dhcp_client_send_system_hostname(self):
+        # The hostname sent by the DHCP client must follow the system hostname, and the lease must be
+        # renewed when the hostname is changed.
+        # See https://github.com/systemd/systemd/issues/36440
+        self.setup_dhcp_client_send_system_hostname('25-dhcp-client-send-system-hostname.network')
+
+        since = datetime.datetime.now()
+        socket.sethostname('test-hostname-new')
+        if enable_debug:
+            self.check_networkd_log('System hostname changed', since=since)
+
+        # The lease time is 2 minutes, hence the new hostname must be sent much earlier than on the
+        # regular renewal.
+        for _ in range(20):
+            output = read_dnsmasq_log_file()
+            if 'client provides name: test-hostname-new' in output:
+                break
+            time.sleep(0.5)
+
+        print('## dnsmasq log after hostname change')
+        print(output)
+        self.assertIn('client provides name: test-hostname-new', output)
+
+    def test_dhcp_client_send_system_hostname_no_updates(self):
+        # With SendHostnameUpdates=no, the hostname known when the interface was configured must be
+        # sent even after the system hostname is changed.
+        self.setup_dhcp_client_send_system_hostname('25-dhcp-client-send-system-hostname-no-updates.network')
+
+        socket.sethostname('test-hostname-new')
+
+        count = read_dnsmasq_log_file().count('client provides name: test-hostname-old')
+        networkctl('renew', 'veth99')
+
+        for _ in range(20):
+            output = read_dnsmasq_log_file()
+            if output.count('client provides name: test-hostname-old') > count:
+                break
+            time.sleep(0.5)
+
+        print('## dnsmasq log after renew')
+        print(output)
+        self.assertGreater(output.count('client provides name: test-hostname-old'), count)
+        self.assertNotIn('test-hostname-new', output)
+
+    def test_dhcp6_client_send_system_hostname(self):
+        # Same as test_dhcp_client_send_system_hostname, but for DHCPv6.
+        self.setup_dhcp_client_send_system_hostname('25-dhcp6-client-send-system-hostname.network')
+        self.wait_address('veth99', r'inet6 2600::[0-9a-f:]*/128', ipv='-6')
+
+        socket.sethostname('test-hostname-new')
+
+        # The lease time is 2 minutes, hence the new hostname must be sent much earlier than on the
+        # regular renewal.
+        for _ in range(20):
+            output = read_dnsmasq_log_file()
+            if 'client provides name: test-hostname-new' in output:
+                break
+            time.sleep(0.5)
+
+        print('## dnsmasq log after hostname change')
+        print(output)
+        self.assertIn('DHCPRENEW(veth-peer)', output)
+        self.assertIn('client provides name: test-hostname-new', output)
+
+    def test_dhcp6_client_renew(self):
+        # "networkctl renew" must renew the DHCPv6 lease too.
+        self.setup_dhcp_client_send_system_hostname('25-dhcp6-client-send-system-hostname.network')
+        self.wait_address('veth99', r'inet6 2600::[0-9a-f:]*/128', ipv='-6')
+
+        self.assertNotIn('DHCPRENEW(veth-peer)', read_dnsmasq_log_file())
+        networkctl('renew', 'veth99')
+
+        for _ in range(20):
+            output = read_dnsmasq_log_file()
+            if 'DHCPRENEW(veth-peer)' in output:
+                break
+            time.sleep(0.5)
+
+        print('## dnsmasq log after renew')
+        print(output)
+        self.assertIn('DHCPRENEW(veth-peer)', output)
+
+    def test_dhcp6_client_renew_on_prefix_change(self):
+        # RFC 8415 section 18.2.12: the lease must be renewed when a new prefix is announced on the link.
+        check_output('ip netns add ns-server')
+        check_output('ip link add veth99 type veth peer veth-peer')
+        check_output('ip link set veth-peer netns ns-server')
+        check_output('ip netns exec ns-server ip link set veth-peer up')
+        check_output('ip netns exec ns-server ip address add 192.168.5.1/24 dev veth-peer')
+        check_output('ip netns exec ns-server ip address add 2600::1/64 dev veth-peer')
+
+        copy_network_unit('25-dhcp6-client-renew-on-prefix-change.network')
+
+        # dnsmasq announces 2601::/64 only when veth-peer has an address in that prefix, and only in its
+        # next periodic RA, hence the short RA interval. Even so, that RA may take about 15 seconds.
+        start_dnsmasq('--dhcp-range=2601::,ra-only', '--ra-param=veth-peer,5', namespace='ns-server')
+        start_networkd()
+        self.wait_online('veth99:routable')
+        self.wait_address('veth99', r'inet6 2600::[0-9a-f:]*/128', ipv='-6')
+
+        # Periodic RAs with unchanged prefixes must not trigger a renewal. Wait for one more RA, which may
+        # take about 15 seconds, and stay well below T1 (1 minute).
+        count = read_dnsmasq_log_file().count('RTR-ADVERT(veth-peer)')
+        for _ in range(40):
+            if read_dnsmasq_log_file().count('RTR-ADVERT(veth-peer)') > count:
+                break
+            time.sleep(0.5)
+        time.sleep(1)
+
+        output = read_dnsmasq_log_file()
+        print('## dnsmasq log before adding a prefix')
+        print(output)
+        self.assertGreater(output.count('RTR-ADVERT(veth-peer)'), count)
+        self.assertNotIn('DHCPRENEW(veth-peer)', output)
+
+        since = datetime.datetime.now()
+        check_output('ip netns exec ns-server ip address add 2601::1/64 dev veth-peer')
+
+        # The lease time is 2 minutes, hence the lease must be renewed much earlier than on the regular
+        # renewal.
+        for _ in range(60):
+            output = read_dnsmasq_log_file()
+            if 'DHCPRENEW(veth-peer)' in output:
+                break
+            time.sleep(0.5)
+
+        print('## dnsmasq log after adding a prefix')
+        print(output)
+        self.assertIn('DHCPRENEW(veth-peer)', output)
+
+        # Make sure the renewal was triggered by the new prefix, not by T1.
+        if enable_debug:
+            self.check_networkd_log('New prefix 2601::/64', since=since)
+            self.check_networkd_log(
+                'Prefixes on the link changed, refreshing DHCPv6 configuration.', since=since
+            )
 
     def test_dhcp_keep_configuration_dynamic(self):
         copy_network_unit(
@@ -10469,7 +10825,7 @@ class NetworkdDHCPPDTests(unittest.TestCase, Utilities):
         self.assertGreater(prefixInfo[0]['PreferredLifetimeUSec'], 0)
         self.assertGreater(prefixInfo[0]['ValidLifetimeUSec'], 0)
 
-    @unittest.skipUnless(shutil.which('dhcpd'), reason='dhcpd is not available')
+    @unittest.skipUnless(shutil.which('kea-dhcp6'), reason='kea-dhcp6 is not available')
     def test_dhcp6pd_no_address(self):
         # For issue #29979.
         copy_network_unit(
@@ -10480,7 +10836,7 @@ class NetworkdDHCPPDTests(unittest.TestCase, Utilities):
 
         start_networkd()
         self.wait_online('veth-peer:routable')
-        start_isc_dhcpd(conf_file='isc-dhcpd-dhcp6pd.conf', ipv='-6')
+        start_kea_dhcp6(conf_file='kea-dhcp6-pd.conf')
         self.wait_online('veth99:degraded')
 
         print('### ip -6 address show dev veth99 scope global')
@@ -10495,7 +10851,7 @@ class NetworkdDHCPPDTests(unittest.TestCase, Utilities):
 
         self.check_dhcp6_prefix('veth99')
 
-    @unittest.skipUnless(shutil.which('dhcpd'), reason='dhcpd is not available')
+    @unittest.skipUnless(shutil.which('kea-dhcp6'), reason='kea-dhcp6 is not available')
     def test_dhcp6pd_no_assign(self):
         # Similar to test_dhcp6pd_no_assign(), but in this case UseAddress=yes (default),
         # However, the server does not provide IA_NA. For issue #31349.
@@ -10507,7 +10863,7 @@ class NetworkdDHCPPDTests(unittest.TestCase, Utilities):
 
         start_networkd()
         self.wait_online('veth-peer:routable')
-        start_isc_dhcpd(conf_file='isc-dhcpd-dhcp6pd-no-range.conf', ipv='-6')
+        start_kea_dhcp6(conf_file='kea-dhcp6-pd-no-range.conf')
         self.wait_online('veth99:degraded')
 
         print('### ip -6 address show dev veth99 scope global')
@@ -10522,7 +10878,7 @@ class NetworkdDHCPPDTests(unittest.TestCase, Utilities):
 
         self.check_dhcp6_prefix('veth99')
 
-    @unittest.skipUnless(shutil.which('dhcpd'), reason='dhcpd is not available')
+    @unittest.skipUnless(shutil.which('kea-dhcp6'), reason='kea-dhcp6 is not available')
     def test_dhcp6pd(self):
         copy_network_unit(
             '25-veth.netdev',
@@ -10545,7 +10901,7 @@ class NetworkdDHCPPDTests(unittest.TestCase, Utilities):
 
         start_networkd()
         self.wait_online('veth-peer:routable')
-        start_isc_dhcpd(conf_file='isc-dhcpd-dhcp6pd.conf', ipv='-6')
+        start_kea_dhcp6(conf_file='kea-dhcp6-pd.conf')
         self.wait_online(
             'veth99:routable',
             'test1:routable',
@@ -10789,6 +11145,40 @@ class NetworkdDHCPPDTests(unittest.TestCase, Utilities):
         self.check_nftset('ifindex', 'dummy98')
 
         self.teardown_nftset('addr6', 'network6', 'ifindex')
+
+    @unittest.skipUnless(shutil.which('kea-dhcp6'), reason='kea-dhcp6 is not available')
+    def test_dhcp6pd_renumber(self):
+        copy_network_unit(
+            '25-veth.netdev',
+            '25-dhcp6pd-server.network',
+            '25-dhcp6pd-upstream.network',
+            '25-veth-downstream-veth97.netdev',
+            '25-dhcp-pd-downstream-veth97.network',
+            '25-dhcp-pd-downstream-veth97-peer.network',
+        )
+
+        start_networkd()
+        self.wait_online('veth-peer:routable')
+        start_kea_dhcp6(conf_file='kea-dhcp6-pd.conf')
+        self.wait_online('veth99:routable', 'veth97:routable', 'veth97-peer:routable')
+
+        # NDisc address (Token=static)
+        old_address = 'inet6 3ffe:501:ffff:[2-9a-f]08:1a:2b:3c:4e/64 (metric 256 |)scope global'
+        self.wait_address('veth97-peer', f'{old_address} dynamic', ipv='-6')
+
+        # The new invocation solicits a new lease, and the server hands out a different prefix.
+        stop_kea_dhcp6()
+        start_kea_dhcp6(conf_file='kea-dhcp6-pd-renumbered.conf')
+        restart_networkd()
+        self.wait_online('veth99:routable', 'veth97:routable', 'veth97-peer:routable')
+
+        self.wait_address(
+            'veth97-peer',
+            'inet6 3ffe:501:fffe:[2-9a-f]08:1a:2b:3c:4e/64 (metric 256 |)scope global dynamic',
+            ipv='-6',
+        )
+        # The old prefix is still announced with zero lifetimes.
+        self.wait_address('veth97-peer', f'{old_address} deprecated dynamic', ipv='-6')
 
     def verify_dhcp4_6rd(self, tunnel_name, address_prefix, address_prefix_re, border_router):
         print('### ip -4 address show dev veth-peer scope global')

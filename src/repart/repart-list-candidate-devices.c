@@ -31,7 +31,7 @@ static void vl_on_disconnect(sd_varlink_server *server, sd_varlink *link, void *
         assert(server);
         assert(link);
 
-        list_candidate_devices_context_free(sd_varlink_set_userdata(link, NULL));
+        list_candidate_devices_context_free(sd_varlink_set_userdata(link, /* userdata= */ NULL));
 }
 
 static int list_candidate_devices_send_remove(sd_varlink *link, sd_device *dev) {
@@ -156,6 +156,8 @@ int vl_method_list_candidate_devices(
         r = sd_varlink_dispatch(link, parameters, dispatch_table, &p);
         if (r != 0)
                 return r;
+
+        /* The filtering below should probably be kept in sync with the one done in src/sysinstall/sysinstall-auto-device.c! */
 
         const BlockDevListFlags listflags =
                 BLOCKDEV_LIST_SHOW_SYMLINKS|
