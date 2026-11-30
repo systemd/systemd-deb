@@ -1,3 +1,25 @@
+systemd (263~rc1-1) unstable; urgency=medium
+
+  [ Nick Rosbrook ]
+  * Update upstream source from tag 'upstream/263_rc1'
+    Update to upstream version '263~rc1'
+    with Debian dir ff0c414ae2e75880d77a6b7ef6205ccbdcfaf109
+  * d/t/boot-and-services: use busybox-static
+  * d/t/upstream: skip remaining problematic tests
+  * d/t/upstream: remove all nura mkosi config on Ubuntu
+  * debian/{*.install,*.manpages}: install files included in v263-r3
+  * shell-completion: conditionalize ptyctl scripts on ENABLE_PTYBROKER
+  * d/libsystem0.symbols: update for 263~rc1
+  * Update lintian-overrides
+  * debian/copyright: update for udev changes
+  * d/t/control: add Depends: systemd-cryptsetup for unit-tests.
+    This is needed by test-veritysetup-generator.sh.
+
+  [ Emil Renner Berthing ]
+  * Use defaults for mDNS enablement.
+
+ -- Nick Rosbrook <enr0n@ubuntu.com>  Mon, 30 Nov 2026 13:53:24 -0500
+
 systemd (262.2-1) unstable; urgency=medium
 
   [ Nick Rosbrook ]
