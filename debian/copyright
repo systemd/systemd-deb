@@ -150,7 +150,8 @@ Files: src/udev/ata_id/ata_id.c
        src/udev/udev-node.h
        src/udev/udev-rules.c
        src/udev/udev-rules.h
-       src/udev/udev-watch.c
+       src/udev/udev-watch-inotify.c
+       src/udev/udev-watch-fanotify.c
        src/udev/udev-watch.h
        src/udev/v4l_id/v4l_id.c
 Copyright: 2003-2012 Kay Sievers <kay@vrfy.org>
