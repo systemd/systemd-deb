@@ -43,6 +43,7 @@ libsystemd.so.0 libsystemd0 #MINVER#
  LIBSYSTEMD_260@LIBSYSTEMD_260 260~rc1
  LIBSYSTEMD_261@LIBSYSTEMD_261 261~rc1
  LIBSYSTEMD_262@LIBSYSTEMD_262 262~rc1
+ LIBSYSTEMD_263@LIBSYSTEMD_263 263~rc1
  sd_booted@LIBSYSTEMD_209 0
  sd_bus_add_fallback@LIBSYSTEMD_221 221
  sd_bus_add_fallback_vtable@LIBSYSTEMD_221 221
@@ -432,6 +433,7 @@ libsystemd.so.0 libsystemd0 #MINVER#
  sd_device_monitor_unref@LIBSYSTEMD_240 240
  sd_device_new_child@LIBSYSTEMD_252 252
  sd_device_new_from_device_id@LIBSYSTEMD_240 240
+ sd_device_new_from_device_node_fd@LIBSYSTEMD_263 263~rc1
  sd_device_new_from_devname@LIBSYSTEMD_251 251
  sd_device_new_from_devnum@LIBSYSTEMD_240 240
  sd_device_new_from_ifindex@LIBSYSTEMD_249 249
@@ -445,6 +447,7 @@ libsystemd.so.0 libsystemd0 #MINVER#
  sd_device_set_sysattr_value@LIBSYSTEMD_240 240
  sd_device_set_sysattr_valuef@LIBSYSTEMD_247 247
  sd_device_trigger@LIBSYSTEMD_248 248
+ sd_device_trigger_with_args@LIBSYSTEMD_263 263~rc1
  sd_device_trigger_with_uuid@LIBSYSTEMD_249 249
  sd_device_unref@LIBSYSTEMD_240 240
  sd_event_add_child@LIBSYSTEMD_221 221
@@ -584,6 +587,7 @@ libsystemd.so.0 libsystemd0 #MINVER#
  sd_journal_get_cutoff_realtime_usec@LIBSYSTEMD_209 0
  sd_journal_get_data@LIBSYSTEMD_209 0
  sd_journal_get_data_threshold@LIBSYSTEMD_209 0
+ sd_journal_get_data_to_fd@LIBSYSTEMD_263 263~rc1
  sd_journal_get_events@LIBSYSTEMD_209 0
  sd_journal_get_fd@LIBSYSTEMD_209 0
  sd_journal_get_monotonic_usec@LIBSYSTEMD_209 0
@@ -759,16 +763,20 @@ libsystemd.so.0 libsystemd0 #MINVER#
  sd_peer_get_session@LIBSYSTEMD_211 211
  sd_peer_get_slice@LIBSYSTEMD_211 211
  sd_peer_get_unit@LIBSYSTEMD_211 211
+ sd_peer_get_unit_cgroup@LIBSYSTEMD_263 263~rc1
  sd_peer_get_user_slice@LIBSYSTEMD_220 220
  sd_peer_get_user_unit@LIBSYSTEMD_211 211
+ sd_peer_get_user_unit_cgroup@LIBSYSTEMD_263 263~rc1
  sd_pid_get_cgroup@LIBSYSTEMD_226 226
  sd_pid_get_machine_name@LIBSYSTEMD_209 0
  sd_pid_get_owner_uid@LIBSYSTEMD_209 0
  sd_pid_get_session@LIBSYSTEMD_209 0
  sd_pid_get_slice@LIBSYSTEMD_209 0
  sd_pid_get_unit@LIBSYSTEMD_209 0
+ sd_pid_get_unit_cgroup@LIBSYSTEMD_263 263~rc1
  sd_pid_get_user_slice@LIBSYSTEMD_220 220
  sd_pid_get_user_unit@LIBSYSTEMD_209 0
+ sd_pid_get_user_unit_cgroup@LIBSYSTEMD_263 263~rc1
  sd_pid_notify@LIBSYSTEMD_214 214
  sd_pid_notify_barrier@LIBSYSTEMD_254 254
  sd_pid_notify_with_fds@LIBSYSTEMD_219 219
@@ -781,8 +789,10 @@ libsystemd.so.0 libsystemd0 #MINVER#
  sd_pidfd_get_session@LIBSYSTEMD_253 253
  sd_pidfd_get_slice@LIBSYSTEMD_253 253
  sd_pidfd_get_unit@LIBSYSTEMD_253 253
+ sd_pidfd_get_unit_cgroup@LIBSYSTEMD_263 263~rc1
  sd_pidfd_get_user_slice@LIBSYSTEMD_253 253
  sd_pidfd_get_user_unit@LIBSYSTEMD_253 253
+ sd_pidfd_get_user_unit_cgroup@LIBSYSTEMD_263 263~rc1
  sd_seat_can_graphical@LIBSYSTEMD_209 0
  sd_seat_can_multi_session@LIBSYSTEMD_209 0
  sd_seat_can_tty@LIBSYSTEMD_209 0
@@ -832,6 +842,7 @@ libsystemd.so.0 libsystemd0 #MINVER#
  sd_varlink_connect_fd@LIBSYSTEMD_257 257~rc1
  sd_varlink_connect_fd_pair@LIBSYSTEMD_257 257~rc1
  sd_varlink_connect_url@LIBSYSTEMD_257 257~rc1
+ sd_varlink_deserialize@LIBSYSTEMD_263 263~rc1
  sd_varlink_detach_event@LIBSYSTEMD_257 257~rc1
  sd_varlink_dispatch@LIBSYSTEMD_257 257~rc1
  sd_varlink_dispatch_again@LIBSYSTEMD_257 257~rc1
@@ -844,6 +855,7 @@ libsystemd.so.0 libsystemd0 #MINVER#
  sd_varlink_errorb@LIBSYSTEMD_257 257~rc1
  sd_varlink_flush@LIBSYSTEMD_257 257~rc1
  sd_varlink_flush_close_unref@LIBSYSTEMD_257 257~rc1
+ sd_varlink_get_connection_id@LIBSYSTEMD_263 263~rc1
  sd_varlink_get_current_method@LIBSYSTEMD_258 258~rc1
  sd_varlink_get_current_parameters@LIBSYSTEMD_257 257~rc1
  sd_varlink_get_description@LIBSYSTEMD_258 258~rc1
@@ -863,10 +875,13 @@ libsystemd.so.0 libsystemd0 #MINVER#
  sd_varlink_idl_dump@LIBSYSTEMD_257 257~rc1
  sd_varlink_idl_format@LIBSYSTEMD_257 257~rc1
  sd_varlink_idl_format_full@LIBSYSTEMD_257 257~rc1
+ sd_varlink_idl_format_json@LIBSYSTEMD_263 263~rc1
  sd_varlink_idl_parse@LIBSYSTEMD_258 258~rc1
  sd_varlink_interface_free@LIBSYSTEMD_258 258~rc1
  sd_varlink_invocation@LIBSYSTEMD_257 257~rc1
  sd_varlink_invoke@LIBSYSTEMD_257 257~rc1
+ sd_varlink_invoke_and_upgrade@LIBSYSTEMD_263 263~rc1
+ sd_varlink_invoke_and_upgradeb@LIBSYSTEMD_263 263~rc1
  sd_varlink_invokeb@LIBSYSTEMD_257 257~rc1
  sd_varlink_is_connected@LIBSYSTEMD_259 259~rc1
  sd_varlink_is_idle@LIBSYSTEMD_257 257~rc1
@@ -888,6 +903,7 @@ libsystemd.so.0 libsystemd0 #MINVER#
  sd_varlink_respond_and_upgradeb@LIBSYSTEMD_262 262~rc1
  sd_varlink_send@LIBSYSTEMD_257 257~rc1
  sd_varlink_sendb@LIBSYSTEMD_257 257~rc1
+ sd_varlink_serialize@LIBSYSTEMD_263 263~rc1
  sd_varlink_server_add_connection@LIBSYSTEMD_257 257~rc1
  sd_varlink_server_add_connection_pair@LIBSYSTEMD_257 257~rc1
  sd_varlink_server_add_connection_stdio@LIBSYSTEMD_257 257~rc1
@@ -898,10 +914,13 @@ libsystemd.so.0 libsystemd0 #MINVER#
  sd_varlink_server_bind_disconnect@LIBSYSTEMD_257 257~rc1
  sd_varlink_server_bind_method@LIBSYSTEMD_257 257~rc1
  sd_varlink_server_bind_method_many_internal@LIBSYSTEMD_257 257~rc1
+ sd_varlink_server_claim_connection@LIBSYSTEMD_263 263~rc1
  sd_varlink_server_connections_max@LIBSYSTEMD_257 257~rc1
  sd_varlink_server_connections_per_uid_max@LIBSYSTEMD_257 257~rc1
  sd_varlink_server_current_connections@LIBSYSTEMD_257 257~rc1
+ sd_varlink_server_deserialize@LIBSYSTEMD_263 263~rc1
  sd_varlink_server_detach_event@LIBSYSTEMD_257 257~rc1
+ sd_varlink_server_disconnect_unclaimed_connections@LIBSYSTEMD_263 263~rc1
  sd_varlink_server_get_event@LIBSYSTEMD_257 257~rc1
  sd_varlink_server_get_userdata@LIBSYSTEMD_257 257~rc1
  sd_varlink_server_listen_address@LIBSYSTEMD_257 257~rc1
@@ -911,6 +930,7 @@ libsystemd.so.0 libsystemd0 #MINVER#
  sd_varlink_server_loop_auto@LIBSYSTEMD_257 257~rc1
  sd_varlink_server_new@LIBSYSTEMD_257 257~rc1
  sd_varlink_server_ref@LIBSYSTEMD_257 257~rc3
+ sd_varlink_server_serialize@LIBSYSTEMD_263 263~rc1
  sd_varlink_server_set_connections_max@LIBSYSTEMD_257 257~rc1
  sd_varlink_server_set_connections_per_uid_max@LIBSYSTEMD_257 257~rc1
  sd_varlink_server_set_description@LIBSYSTEMD_257 257~rc1
@@ -925,8 +945,10 @@ libsystemd.so.0 libsystemd0 #MINVER#
  sd_varlink_set_input_sensitive@LIBSYSTEMD_257 257~rc1
  sd_varlink_set_relative_timeout@LIBSYSTEMD_257 257~rc1
  sd_varlink_set_sentinel@LIBSYSTEMD_261 261~rc1
+ sd_varlink_set_serialize_pending@LIBSYSTEMD_263 263~rc1
  sd_varlink_set_userdata@LIBSYSTEMD_257 257~rc1
  sd_varlink_take_fd@LIBSYSTEMD_257 257~rc1
  sd_varlink_unref@LIBSYSTEMD_257 257~rc1
  sd_varlink_wait@LIBSYSTEMD_257 257~rc1
+ sd_varlink_wants_reply@LIBSYSTEMD_263 263~rc1
  sd_watchdog_enabled@LIBSYSTEMD_209 0
