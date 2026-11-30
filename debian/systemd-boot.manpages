@@ -11,4 +11,4 @@ debian/tmp/usr/share/man/man8/systemd-bless-boot.8
 debian/tmp/usr/share/man/man8/systemd-bless-boot-generator.8
 debian/tmp/usr/share/man/man8/systemd-bless-boot.service.8
 debian/tmp/usr/share/man/man8/systemd-boot-random-seed.service.8
-<pkg.systemd.upstream> debian/tmp/usr/share/man/man8/systemd-efivars-clear.service.8
+debian/tmp/usr/share/man/man8/systemd-efivars-clear.service.8
