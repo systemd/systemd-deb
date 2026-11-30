@@ -3,3 +3,5 @@ systemd-boot: spare-manual-page
 # Needed as a workaround for dpkg bug w.r.t. usrmerge
 systemd-boot: conflicts-with-version systemd (<< 256-2~)
 systemd-boot: conflicts-with-version systemd-boot-efi (<< 256-2~)
+# This is a valid target
+systemd-boot: systemd-service-file-refers-to-unusual-wantedby-target factory-reset.target [usr/lib/systemd/system/systemd-efivars-clear.service]
