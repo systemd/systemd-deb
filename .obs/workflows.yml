@@ -1,17 +1,17 @@
 rebuild:
   steps:
     - trigger_services:
-        project: system:systemd:stable
+        project: system:systemd
         package: systemd
   filters:
     event: push
     branches:
       only:
-        - v262-stable
+        - main
 ci:
   steps:
     - branch_package:
-        source_project: system:systemd:stable
+        source_project: system:systemd
         source_package: systemd
         target_project: system:systemd:ci
     # Also prepare some images, but disabled by default to avoid wasting cpu/disk
@@ -22,6 +22,23 @@ ci:
     - link_package:
         source_project: system:systemd
         source_package: uki-fedora
+        target_project: system:systemd:ci
+    # Also prepare sysexts, also disabled by default
+    - link_package:
+        source_project: system:systemd
+        source_package: systemd-sysext-rh
+        target_project: system:systemd:ci
+    - link_package:
+        source_project: system:systemd
+        source_package: systemd-sysext-suse
+        target_project: system:systemd:ci
+    - link_package:
+        source_project: system:systemd
+        source_package: systemd-sysext-deb
+        target_project: system:systemd:ci
+    - link_package:
+        source_project: system:systemd
+        source_package: systemd-sysext-arch
         target_project: system:systemd:ci
     - set_flags:
         flags:
@@ -42,12 +59,6 @@ ci:
             package: systemd
             repository: Ubuntu_26.04
             architecture: i586
-          # No packaging support for building SUSE on stable branches
-          - type: build
-            status: disable
-            project: system:systemd:ci
-            package: systemd
-            repository: openSUSE_Tumbleweed
           # Then enable systemd package builds only, so that images stay disabled
           - type: build
             status: enable
@@ -57,4 +68,4 @@ ci:
     event: pull_request
     branches:
       only:
-        - v262-stable
+        - main

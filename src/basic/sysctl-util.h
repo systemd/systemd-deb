@@ -27,7 +27,7 @@ static inline int sysctl_read_lu(const char *property, unsigned long *ret) {
 int sysctl_write_full(const char *property, const char *value, Hashmap **shadow);
 int sysctl_writef(const char *property, const char *format, ...) _printf_(2, 3);
 static inline int sysctl_write(const char *property, const char *value) {
-        return sysctl_write_full(property, value, NULL);
+        return sysctl_write_full(property, value, /* shadow= */ NULL);
 }
 int sysctl_write_verify(const char *property, const char *value);
 

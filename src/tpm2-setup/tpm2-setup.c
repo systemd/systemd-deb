@@ -43,7 +43,7 @@ STATIC_DESTRUCTOR_REGISTER(arg_tpm2_device, freep);
 COMMAND(
         "systemd-tpm2-setup\0",
         "Set up the TPM2 Storage Root Key (SRK) and Endorsement Key (EK), and initialize NvPCRs.",
-        .man_pages = "systemd-tpm2-setup(8)\0",
+        .man_page = "systemd-tpm2-setup(8)",
 );
 
 #define TPM2_SRK_PEM_PERSISTENT_PATH "/var/lib/systemd/tpm2-srk-public-key.pem"
@@ -200,7 +200,7 @@ static int load_public_key_tpm2(struct public_key_data *ret) {
                         &data.public,
                         /* ret_name= */ NULL,
                         /* ret_qname= */ NULL,
-                        NULL);
+                        /* ret_handle= */ NULL);
         if (r == -EDEADLK)
                 return r;
         if (r < 0)
@@ -301,7 +301,7 @@ static int setup_srk(void) {
         /* Write out public key (note that we only do that as a help to the user, we don't make use of this ever */
         _cleanup_(unlink_and_freep) char *t = NULL;
         _cleanup_fclose_ FILE *f = NULL;
-        r = fopen_tmpfile_linkable(pem_path, O_WRONLY|O_CLOEXEC, &t, &f);
+        r = fopen_tmpfile_linkable(pem_path, O_WRONLY, &t, &f);
         if (r < 0)
                 return log_error_errno(r, "Failed to open SRK public key file '%s' for writing: %m", pem_path);
 
@@ -324,7 +324,7 @@ static int setup_srk(void) {
         (void) mkdir_parents(tpm2b_public_path, 0755);
 
         /* Now also write this out in TPM2B_PUBLIC format */
-        r = fopen_tmpfile_linkable(tpm2b_public_path, O_WRONLY|O_CLOEXEC, &t, &f);
+        r = fopen_tmpfile_linkable(tpm2b_public_path, O_WRONLY, &t, &f);
         if (r < 0)
                 return log_error_errno(r, "Failed to open SRK public key file '%s' for writing: %m", tpm2b_public_path);
 
@@ -417,7 +417,7 @@ typedef struct SetupNvPCRContext {
         Tpm2Context *tpm2_context;
         size_t n_already, n_initialized, n_failed, n_skipped;
         bool nv_space_exhausted; /* Set once the TPM ran out of NV index space, so we skip the rest. */
-        bool nvpcr_unauthorized; /* Set if NvPCR initialization is not authorized in this boot, so we skip the rest. */
+        bool not_in_initrd; /* Set once NvPCR initialization was refused outside the initrd, so we log it once. */
         Set *done;
 } SetupNvPCRContext;
 
@@ -449,12 +449,6 @@ static int setup_nvpcr_one(
                 return 0;
         }
 
-        if (c->nvpcr_unauthorized) {
-                log_debug("NvPCR initialization is not authorized in this boot, skipping allocation of NvPCR '%s'.", name);
-                c->n_skipped++;
-                return 0;
-        }
-
         r = tpm2_nvpcr_initialize(c->tpm2_context, /* session= */ NULL, name);
         if (r == -EOPNOTSUPP) {
                 c->n_failed++;
@@ -472,16 +466,18 @@ static int setup_nvpcr_one(
                                         LOG_MESSAGE("The TPM's NV index space is exhausted, skipping allocation of NvPCR '%s' and any less important ones: %m", name),
                                         LOG_MESSAGE_ID(SD_MESSAGE_TPM_NVINDEX_EXHAUSTED_STR));
         }
-        if (r == -ENOKEY) {
-                /* NvPCR initialization is not authorized in this boot, because the booted UKI carries no
-                 * PCR public key or no signed PCR policy for NvPCR initialization, or because we're not
-                 * running in the initrd. This is not an error, the NvPCR simply won't be available in
-                 * this boot. */
-                c->nvpcr_unauthorized = true;
-                c->n_skipped++;
-                return log_struct_errno(LOG_NOTICE, r,
-                                        LOG_MESSAGE("NvPCR initialization is not authorized in this boot (no PCR public key, no signed PCR policy for NvPCR initialization, or not running in the initrd), unable to allocate NvPCR '%s' and any others: %m", name),
-                                        LOG_MESSAGE_ID(SD_MESSAGE_TPM_NVPCR_UNAUTHORIZED_STR));
+        if (r == -ENOMEDIUM) {
+                /* This happens if systemd-tpm2-setup-early.service is not included in the initrd and hence
+                 * runs after the transition to the root file system. NvPCRs that were already initialized
+                 * in the initrd (lazily by systemd-pcrextend) aren't affected by this. */
+                c->n_failed++;
+                if (c->not_in_initrd)
+                        return log_debug_errno(r, "Not running in the initrd, not initializing NvPCR '%s'.", name);
+
+                c->not_in_initrd = true;
+                return log_error_errno(r,
+                                       "NvPCRs can only be initialized in the initrd, not initializing NvPCR '%s'. "
+                                       "Is systemd-tpm2-setup-early.service included in the initrd?", name);
         }
         if (r < 0) {
                 c->n_failed++;
@@ -582,9 +578,6 @@ static int setup_nvpcr(void) {
         if (c.nv_space_exhausted)
                 log_notice("Skipped %zu lowest-priority NvPCR(s) because the TPM's NV index space is exhausted, proceeding anyway.", c.n_skipped);
 
-        if (c.nvpcr_unauthorized)
-                log_notice("Skipped %zu NvPCR(s) because NvPCR initialization is not authorized in this boot, proceeding anyway.", c.n_skipped);
-
         if (c.n_failed > 0)
                 log_warning("%zu NvPCRs failed to initialize, proceeding anyway.", c.n_failed);
 
@@ -604,8 +597,6 @@ static int setup_nvpcr(void) {
                 return EX_UNAVAILABLE;   /* e.g. no NvPCR support in TPM */
         if (ret == -ENOBUFS)
                 return EX_CANTCREAT;     /* NV index space on TPM exhausted */
-        if (ret == -ENOKEY)
-                return EX_CONFIG;        /* NvPCR initialization not authorized in this boot */
 
         return ret;
 }

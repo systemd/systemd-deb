@@ -1005,14 +1005,6 @@ int pidref_is_my_child(PidRef *pid) {
         return ppid == getpid_cached();
 }
 
-int pid_is_my_child(pid_t pid) {
-
-        if (pid == 0)
-                return false;
-
-        return pidref_is_my_child(&PIDREF_MAKE_FROM_PID(pid));
-}
-
 int pidref_is_unwaited(PidRef *pid) {
         int r;
 
@@ -1027,7 +1019,7 @@ int pidref_is_unwaited(PidRef *pid) {
         if (pid->pid == 1 || pidref_is_self(pid))
                 return true;
 
-        r = pidref_kill(pid, 0);
+        r = pidref_kill(pid, /* sig= */ 0);
         if (r == -ESRCH)
                 return false;
         if (r < 0)
@@ -1124,7 +1116,7 @@ int pidref_from_same_root_fs(PidRef *a, PidRef *b) {
         const char *roota = procfs_file_alloca(a->pid, "root");
         const char *rootb = procfs_file_alloca(b->pid, "root");
 
-        int result = inode_same(roota, rootb, 0);
+        int result = inode_same(roota, rootb, /* flags= */ 0);
         if (result == -ENOENT)
                 return proc_mounted() == 0 ? -ENOSYS : -ESRCH;
         if (result < 0)
@@ -1248,7 +1240,7 @@ void valgrind_summary_hack(void) {
                         log_info("Spawned valgrind helper as PID "PID_FMT".", pid);
                         _cleanup_(pidref_done) PidRef pidref = PIDREF_MAKE_FROM_PID(pid);
                         (void) pidref_set_pid(&pidref, pid);
-                        (void) pidref_wait_for_terminate(&pidref, NULL);
+                        (void) pidref_wait_for_terminate(&pidref, /* ret_si= */ NULL);
                 }
         }
 #endif
@@ -1319,7 +1311,7 @@ void reset_cached_pid(void) {
 
 pid_t getpid_cached(void) {
         static bool installed = false;
-        pid_t current_value = CACHED_PID_UNSET;
+        pid_t current_value;
 
         /* getpid_cached() is much like getpid(), but caches the value in local memory, to avoid having to invoke a
          * system call each time. This restores glibc behaviour from before 2.24, when getpid() was unconditionally
@@ -1330,6 +1322,13 @@ pid_t getpid_cached(void) {
          * https://sourceware.org/git/gitweb.cgi?p=glibc.git;h=c579f48edba88380635ab98cb612030e3ed8691e
          */
 
+        /* The compare-and-exchange below is a locked read-modify-write even when it fails. Almost all calls
+         * find the PID cached, hence check for it with a plain load first. */
+        current_value = __atomic_load_n(&cached_pid, __ATOMIC_RELAXED);
+        if (current_value > 0)
+                return current_value;
+
+        current_value = CACHED_PID_UNSET;
         (void) __atomic_compare_exchange_n(
                         &cached_pid,
                         &current_value,
@@ -1442,6 +1441,8 @@ int pidref_safe_fork_full(
         assert(!FLAGS_SET(flags, FORK_WAIT|FORK_FREEZE));
         assert(!FLAGS_SET(flags, FORK_DETACH) ||
                (flags & (FORK_WAIT|FORK_DEATHSIG_SIGTERM|FORK_DEATHSIG_SIGINT|FORK_DEATHSIG_SIGKILL)) == 0);
+        /* pack_fds() moves the fds with O_CLOEXEC set */
+        assert(!FLAGS_SET(flags, FORK_PACK_FDS) || FLAGS_SET(flags, FORK_CLOEXEC_OFF));
 
         /* A wrapper around fork(), that does a couple of important initializations in addition to mere
          * forking. If provided, ret is initialized in both the parent and the child process, both times
@@ -1684,7 +1685,7 @@ int pidref_safe_fork_full(
 
         if (FLAGS_SET(flags, FORK_NEW_MOUNTNS | FORK_MOUNTNS_SLAVE)) {
                 /* Optionally, make sure we never propagate mounts to the host. */
-                if (mount(NULL, "/", NULL, MS_SLAVE | MS_REC, NULL) < 0) {
+                if (mount(/* source= */ NULL, "/", /* filesystemtype= */ NULL, MS_SLAVE | MS_REC, /* data= */ NULL) < 0) {
                         log_full_errno(prio, errno, "Failed to remount root directory as MS_SLAVE: %m");
                         _exit(EXIT_FAILURE);
                 }
@@ -1752,7 +1753,7 @@ int pidref_safe_fork_full(
         }
 
         if (flags & FORK_CLOEXEC_OFF) {
-                r = fd_cloexec_many(except_fds, n_except_fds, false);
+                r = fd_cloexec_many(except_fds, n_except_fds, /* cloexec= */ false);
                 if (r < 0) {
                         log_full_errno(prio, r, "Failed to turn off O_CLOEXEC on file descriptors: %m");
                         _exit(EXIT_FAILURE);
@@ -1861,7 +1862,7 @@ int namespace_fork_full(
                 /* We mask a few flags here that either make no sense for the grandchild, or that we don't have to do again */
                 r = pidref_safe_fork_full(
                                 inner_name,
-                                NULL,
+                                /* stdio_fds= */ NULL,
                                 except_fds, n_except_fds,
                                 flags & ~(FORK_WAIT|FORK_RESET_SIGNALS|FORK_REARRANGE_STDIO|FORK_FLUSH_STDIO|FORK_STDOUT_TO_STDERR),
                                 &pidref_inner);
@@ -1948,7 +1949,7 @@ int get_oom_score_adjust(int *ret) {
         _cleanup_free_ char *t = NULL;
         int r, a;
 
-        r = read_virtual_file("/proc/self/oom_score_adj", SIZE_MAX, &t, NULL);
+        r = read_virtual_file("/proc/self/oom_score_adj", SIZE_MAX, &t, /* ret_size= */ NULL);
         if (r < 0)
                 return r;
 
@@ -2024,7 +2025,7 @@ _noreturn_ void freeze(void) {
         /* Make sure nobody waits for us (i.e. on one of our sockets) anymore. Note that we use
          * close_all_fds_without_malloc() instead of plain close_all_fds() here, since we want this function
          * to be compatible with being called from signal handlers. */
-        (void) close_all_fds_without_malloc(NULL, 0);
+        (void) close_all_fds_without_malloc(/* except= */ NULL, /* n_except= */ 0);
 
         /* Let's not freeze right away, but keep reaping zombies. */
         for (;;) {
@@ -2104,17 +2105,17 @@ int execvpe_safe(const char *file, char * const *argv, char * const *envp) {
 
         assert(file);
         assert(argv);
-        assert(envp);
 
         /* Like execvpe(), but doesn't fall back to running the file via /bin/sh if execve() fails with
          * ENOEXEC. Without this a truncated or otherwise broken binary would "successfully" run as an empty
-         * shell script instead of failing. Returns a negative errno on failure. */
+         * shell script instead of failing. Returns a negative errno on failure. A NULL envp is treated as
+         * an empty environment, like execve() does. */
 
         r = find_executable(file, &resolved);
         if (r < 0)
                 return r;
 
-        execve(resolved, argv, envp);
+        execve(resolved, argv, envp ?: STRV_EMPTY);
         return -errno;
 }
 
@@ -2168,9 +2169,9 @@ int posix_spawn_wrapper(
                 if (r < 0)
                         return r;
 
-                cgroup_fd = open(resolved_cgroup, O_PATH|O_DIRECTORY|O_CLOEXEC);
+                cgroup_fd = xopenat(AT_FDCWD, resolved_cgroup, O_PATH|O_DIRECTORY);
                 if (cgroup_fd < 0)
-                        return -errno;
+                        return cgroup_fd;
 
                 r = posix_spawnattr_setcgroup_np(&attr, cgroup_fd);
                 if (r == 0)
@@ -2190,7 +2191,7 @@ int posix_spawn_wrapper(
 
         _cleanup_close_ int pidfd = -EBADF;
 
-        r = pidfd_spawn(&pidfd, path, NULL, &attr, argv, envp);
+        r = pidfd_spawn(&pidfd, path, /* file_actions= */ NULL, &attr, argv, envp);
         if (ERRNO_IS_NOT_SUPPORTED(r) && FLAGS_SET(flags, POSIX_SPAWN_SETCGROUP) && cg_is_threaded(cgroup) > 0)
                 return -EUCLEAN; /* clone3() could also return EOPNOTSUPP if the target cgroup is in threaded mode,
                                     turn that into something recognizable */
@@ -2209,7 +2210,7 @@ int posix_spawn_wrapper(
                 if (r != 0)
                         return -r;
 
-                r = pidfd_spawn(&pidfd, path, NULL, &attr, argv, envp);
+                r = pidfd_spawn(&pidfd, path, /* file_actions= */ NULL, &attr, argv, envp);
         }
         if (r == 0) {
                 r = pidref_set_pidfd_consume(ret_pidref, TAKE_FD(pidfd));

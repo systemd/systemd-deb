@@ -281,8 +281,10 @@ static void session_save_devices(Session *s, FILE *f) {
         }
 }
 
-static int trigger_xaccess(char * const *extra_devices) {
+static int trigger_xaccess(Manager *m, char * const *extra_devices) {
         int r;
+
+        assert(m);
 
         if (strv_isempty(extra_devices))
                 return 0;
@@ -315,14 +317,14 @@ static int trigger_xaccess(char * const *extra_devices) {
                         continue;
 
                 /* In case people mistag devices without nodes, we need to ignore this. */
-                r = sd_device_get_devname(d, NULL);
+                r = sd_device_get_devname(d, /* ret= */ NULL);
                 if (r == -ENOENT)
                         continue;
                 if (r < 0)
                         return r;
 
                 sd_id128_t uuid;
-                r = sd_device_trigger_with_uuid(d, SD_DEVICE_CHANGE, &uuid);
+                r = device_trigger_with_timestamp(d, SD_DEVICE_CHANGE, m->device_trigger_args, &uuid);
                 if (r < 0) {
                         log_device_debug_errno(d, r, "Failed to trigger 'change' event, ignoring: %m");
                         continue;
@@ -345,13 +347,13 @@ int session_save(Session *s) {
         if (!s->started)
                 return 0;
 
-        r = mkdir_safe_label("/run/systemd/sessions", 0755, 0, 0, MKDIR_WARN_MODE);
+        r = mkdir_safe_label("/run/systemd/sessions", 0755, /* uid= */ 0, /* gid= */ 0, MKDIR_WARN_MODE);
         if (r < 0)
                 return log_error_errno(r, "Failed to create /run/systemd/sessions/: %m");
 
         _cleanup_(unlink_and_freep) char *temp_path = NULL;
         _cleanup_fclose_ FILE *f = NULL;
-        r = fopen_tmpfile_linkable(s->state_file, O_WRONLY|O_CLOEXEC, &temp_path, &f);
+        r = fopen_tmpfile_linkable(s->state_file, O_WRONLY, &temp_path, &f);
         if (r < 0)
                 return log_error_errno(r, "Failed to create state file '%s': %m", s->state_file);
 
@@ -453,7 +455,7 @@ static int session_load_devices(Session *s, const char *devices) {
                 dev_t dev;
                 int k;
 
-                k = extract_first_word(&p, &word, NULL, 0);
+                k = extract_first_word(&p, &word, /* separators= */ NULL, /* flags= */ 0);
                 if (k <= 0) {
                         RET_GATHER(r, k);
                         break;
@@ -703,8 +705,8 @@ int session_load(Session *s) {
         }
 
         if (controller) {
-                if (bus_name_has_owner(s->manager->bus, controller, NULL) > 0) {
-                        session_set_controller(s, controller, false, false);
+                if (bus_name_has_owner(s->manager->bus, controller, /* reterr_error= */ NULL) > 0) {
+                        session_set_controller(s, controller, /* force= */ false, /* prepare= */ false);
                         session_load_devices(s, devices);
                 } else
                         session_restore_vt(s);
@@ -873,7 +875,7 @@ static int session_setup_stop_on_idle_timer(Session *s) {
                         &s->stop_on_idle_event_source,
                         CLOCK_MONOTONIC,
                         s->manager->stop_idle_session_usec,
-                        0,
+                        /* accuracy= */ 0,
                         session_dispatch_stop_on_idle, s);
         if (r < 0)
                 return log_error_errno(r, "Failed to add stop on idle session event source: %m");
@@ -885,6 +887,7 @@ int session_start(Session *s, sd_bus_message *properties, sd_bus_error *error) {
         int r;
 
         assert(s);
+        assert(s->manager);
 
         if (!s->user)
                 return -ESTALE;
@@ -939,10 +942,10 @@ int session_start(Session *s, sd_bus_message *properties, sd_bus_error *error) {
         if (s->seat)
                 (void) seat_save(s->seat);
 
-        (void) trigger_xaccess(s->extra_device_access);
+        (void) trigger_xaccess(s->manager, s->extra_device_access);
 
         /* Send signals */
-        (void) session_send_signal(s, true);
+        (void) session_send_signal(s, /* new_session= */ true);
         (void) user_send_changed(s->user, "Display");
 
         if (s->seat && s->seat->active == s)
@@ -1003,6 +1006,7 @@ int session_stop(Session *s, bool force) {
         int r;
 
         assert(s);
+        assert(s->manager);
 
         /* This is called whenever we begin with tearing down a session record. It's called in four cases: explicit API
          * request via the bus (either directly for the session object or for the seat or user object this session
@@ -1031,7 +1035,7 @@ int session_stop(Session *s, bool force) {
         (void) session_save(s);
         (void) user_save(s->user);
 
-        (void) trigger_xaccess(s->extra_device_access);
+        (void) trigger_xaccess(s->manager, s->extra_device_access);
 
         return r;
 }
@@ -1066,13 +1070,13 @@ int session_finalize(Session *s) {
         user_add_to_gc_queue(s->user);
 
         if (s->started) {
-                session_send_signal(s, false);
+                session_send_signal(s, /* new_session= */ false);
                 s->started = false;
         }
 
         if (s->seat) {
                 if (s->seat->active == s)
-                        seat_set_active(s->seat, NULL);
+                        seat_set_active(s->seat, /* session= */ NULL);
 
                 seat_save(s->seat);
         }
@@ -1107,7 +1111,7 @@ int session_release(Session *s) {
                         s->manager->event,
                         &s->timer_event_source,
                         CLOCK_MONOTONIC,
-                        RELEASE_USEC, 0,
+                        RELEASE_USEC, /* accuracy= */ 0,
                         release_timeout_callback, s);
 }
 
@@ -1150,7 +1154,7 @@ static int get_process_ctty_atime(pid_t pid, usec_t *atime) {
         assert(pid > 0);
         assert(atime);
 
-        r = get_ctty(pid, NULL, &p);
+        r = get_ctty(pid, /* ret_devnr= */ NULL, &p);
         if (r < 0)
                 return r;
 
@@ -1427,7 +1431,7 @@ static int session_open_vt(Session *s, bool reopen) {
 
         sprintf(path, "/dev/tty%u", s->vtnr);
 
-        fd = open_terminal(path, O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+        fd = open_terminal(path, O_RDWR | O_NONBLOCK | O_NOCTTY);
         if (fd < 0)
                 return log_error_errno(fd, "Cannot open VT %s of session %s: %m", path, s->id);
 
@@ -1631,7 +1635,7 @@ int session_set_controller(Session *s, const char *sender, bool force, bool prep
                 }
         }
 
-        session_release_controller(s, true);
+        session_release_controller(s, /* notify= */ true);
         s->controller = TAKE_PTR(name);
         (void) session_save(s);
 
@@ -1646,7 +1650,7 @@ void session_drop_controller(Session *s) {
 
         s->track = sd_bus_track_unref(s->track);
         session_set_type(s, s->original_type);
-        session_release_controller(s, false);
+        session_release_controller(s, /* notify= */ false);
         (void) session_save(s);
         session_restore_vt(s);
 }

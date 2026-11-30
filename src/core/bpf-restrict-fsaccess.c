@@ -8,8 +8,9 @@
 #include "alloc-util.h"
 #include "bpf-restrict-fsaccess.h"
 #include "devnum-util.h"
+#include "dissect-image.h"
 #include "fd-util.h"
-#include "fileio.h"
+#include "fs-util.h"
 #include "initrd-util.h"
 #include "log.h"
 #include "lsm-util.h"
@@ -31,15 +32,17 @@ static const char* const restrict_filesystem_access_table[_RESTRICT_FILESYSTEM_A
 DEFINE_STRING_TABLE_LOOKUP_WITH_BOOLEAN(restrict_filesystem_access, RestrictFileSystemAccess, RESTRICT_FILESYSTEM_ACCESS_EXEC);
 
 const char* const restrict_fsaccess_link_names[_RESTRICT_FILESYSTEM_ACCESS_LINK_MAX] = {
-        [RESTRICT_FILESYSTEM_ACCESS_LINK_BDEV_SETINTEGRITY] = "restrict-fsaccess-bdev-setintegrity-link",
-        [RESTRICT_FILESYSTEM_ACCESS_LINK_BDEV_FREE]         = "restrict-fsaccess-bdev-free-link",
-        [RESTRICT_FILESYSTEM_ACCESS_LINK_BPRM_CHECK]        = "restrict-fsaccess-bprm-check-link",
-        [RESTRICT_FILESYSTEM_ACCESS_LINK_MMAP_FILE]         = "restrict-fsaccess-mmap-file-link",
-        [RESTRICT_FILESYSTEM_ACCESS_LINK_FILE_MPROTECT]     = "restrict-fsaccess-file-mprotect-link",
-        [RESTRICT_FILESYSTEM_ACCESS_LINK_PTRACE_GUARD]      = "restrict-fsaccess-ptrace-guard-link",
-        [RESTRICT_FILESYSTEM_ACCESS_LINK_BPF_MAP_GUARD]     = "restrict-fsaccess-bpf-map-guard-link",
-        [RESTRICT_FILESYSTEM_ACCESS_LINK_BPF_PROG_GUARD]    = "restrict-fsaccess-bpf-prog-guard-link",
-        [RESTRICT_FILESYSTEM_ACCESS_LINK_BPF_GUARD]         = "restrict-fsaccess-bpf-guard-link",
+        [RESTRICT_FILESYSTEM_ACCESS_LINK_BDEV_SETINTEGRITY]   = "restrict-fsaccess-bdev-setintegrity-link",
+        [RESTRICT_FILESYSTEM_ACCESS_LINK_BDEV_FREE]           = "restrict-fsaccess-bdev-free-link",
+        [RESTRICT_FILESYSTEM_ACCESS_LINK_BPRM_CHECK]          = "restrict-fsaccess-bprm-check-link",
+        [RESTRICT_FILESYSTEM_ACCESS_LINK_MMAP_FILE]           = "restrict-fsaccess-mmap-file-link",
+        [RESTRICT_FILESYSTEM_ACCESS_LINK_FILE_MPROTECT]       = "restrict-fsaccess-file-mprotect-link",
+        [RESTRICT_FILESYSTEM_ACCESS_LINK_PTRACE_GUARD]        = "restrict-fsaccess-ptrace-guard-link",
+        [RESTRICT_FILESYSTEM_ACCESS_LINK_BPF_MAP_GUARD]       = "restrict-fsaccess-bpf-map-guard-link",
+        [RESTRICT_FILESYSTEM_ACCESS_LINK_BPF_PROG_GUARD]      = "restrict-fsaccess-bpf-prog-guard-link",
+        [RESTRICT_FILESYSTEM_ACCESS_LINK_BPF_GUARD]           = "restrict-fsaccess-bpf-guard-link",
+        [RESTRICT_FILESYSTEM_ACCESS_LINK_BPRM_CREDS_FOR_EXEC] = "restrict-fsaccess-bprm-creds-for-exec-link",
+        [RESTRICT_FILESYSTEM_ACCESS_LINK_MMAP_ADDR]           = "restrict-fsaccess-mmap-addr-link",
 };
 
 #if BPF_FRAMEWORK && HAVE_LSM_INTEGRITY_TYPE
@@ -70,35 +73,29 @@ assert_cc(INITRAMFS_S_DEV_OFF % sizeof(uint32_t) == 0);
  * width so widening initramfs_s_dev fails the build instead of silently
  * clearing only the low bytes. */
 assert_cc(sizeof_field(typeof_field(struct restrict_fsaccess_bpf, bss[0]), initramfs_s_dev) == sizeof(uint32_t));
+/* NUM_PROTECTED_OBJS in the BPF program must match the link list. */
+assert_cc(sizeof_field(typeof_field(struct restrict_fsaccess_bpf, bss[0]), protected_prog_ids) ==
+          _RESTRICT_FILESYSTEM_ACCESS_LINK_MAX * sizeof(uint32_t));
+assert_cc(sizeof_field(typeof_field(struct restrict_fsaccess_bpf, bss[0]), protected_link_ids) ==
+          _RESTRICT_FILESYSTEM_ACCESS_LINK_MAX * sizeof(uint32_t));
 
 /* Build the skeleton links array indexed by the link enum.
  * For BDEV_SETINTEGRITY, use whichever variant was loaded (full or compat).
  * This compat logic can be removed once the kernel baseline includes
  * 1271a40eeafa ("bpf: Allow access to const void pointer arguments"). */
-#define RESTRICT_FSACCESS_LINKS(obj) {                                                                      \
-        [RESTRICT_FILESYSTEM_ACCESS_LINK_BDEV_SETINTEGRITY] = (obj)->links.restrict_fsaccess_bdev_setintegrity ?:        \
-                                                 (obj)->links.restrict_fsaccess_bdev_setintegrity_compat,   \
-        [RESTRICT_FILESYSTEM_ACCESS_LINK_BDEV_FREE]         = (obj)->links.restrict_fsaccess_bdev_free,                  \
-        [RESTRICT_FILESYSTEM_ACCESS_LINK_BPRM_CHECK]        = (obj)->links.restrict_fsaccess_bprm_check,                 \
-        [RESTRICT_FILESYSTEM_ACCESS_LINK_MMAP_FILE]         = (obj)->links.restrict_fsaccess_mmap_file,                  \
-        [RESTRICT_FILESYSTEM_ACCESS_LINK_FILE_MPROTECT]     = (obj)->links.restrict_fsaccess_file_mprotect,              \
-        [RESTRICT_FILESYSTEM_ACCESS_LINK_PTRACE_GUARD]      = (obj)->links.restrict_fsaccess_ptrace_guard,               \
-        [RESTRICT_FILESYSTEM_ACCESS_LINK_BPF_MAP_GUARD]     = (obj)->links.restrict_fsaccess_bpf_map_guard,              \
-        [RESTRICT_FILESYSTEM_ACCESS_LINK_BPF_PROG_GUARD]    = (obj)->links.restrict_fsaccess_bpf_prog_guard,             \
-        [RESTRICT_FILESYSTEM_ACCESS_LINK_BPF_GUARD]         = (obj)->links.restrict_fsaccess_bpf_guard,                  \
-}
-
-static bool dm_verity_require_signatures(void) {
-        int r;
-
-        r = read_boolean_file("/sys/module/dm_verity/parameters/require_signatures");
-        if (r < 0) {
-                if (r != -ENOENT)
-                        log_warning_errno(r, "bpf-restrict-fsaccess: Failed to read dm-verity require_signatures: %m");
-                return false;
-        }
-
-        return r > 0;
+#define RESTRICT_FSACCESS_LINKS(obj) {                                                                                   \
+        [RESTRICT_FILESYSTEM_ACCESS_LINK_BDEV_SETINTEGRITY]   = (obj)->links.restrict_fsaccess_bdev_setintegrity ?:      \
+                                                                (obj)->links.restrict_fsaccess_bdev_setintegrity_compat, \
+        [RESTRICT_FILESYSTEM_ACCESS_LINK_BDEV_FREE]           = (obj)->links.restrict_fsaccess_bdev_free,                \
+        [RESTRICT_FILESYSTEM_ACCESS_LINK_BPRM_CHECK]          = (obj)->links.restrict_fsaccess_bprm_check,               \
+        [RESTRICT_FILESYSTEM_ACCESS_LINK_MMAP_FILE]           = (obj)->links.restrict_fsaccess_mmap_file,                \
+        [RESTRICT_FILESYSTEM_ACCESS_LINK_FILE_MPROTECT]       = (obj)->links.restrict_fsaccess_file_mprotect,            \
+        [RESTRICT_FILESYSTEM_ACCESS_LINK_PTRACE_GUARD]        = (obj)->links.restrict_fsaccess_ptrace_guard,             \
+        [RESTRICT_FILESYSTEM_ACCESS_LINK_BPF_MAP_GUARD]       = (obj)->links.restrict_fsaccess_bpf_map_guard,            \
+        [RESTRICT_FILESYSTEM_ACCESS_LINK_BPF_PROG_GUARD]      = (obj)->links.restrict_fsaccess_bpf_prog_guard,           \
+        [RESTRICT_FILESYSTEM_ACCESS_LINK_BPF_GUARD]           = (obj)->links.restrict_fsaccess_bpf_guard,                \
+        [RESTRICT_FILESYSTEM_ACCESS_LINK_BPRM_CREDS_FOR_EXEC] = (obj)->links.restrict_fsaccess_bprm_creds_for_exec,      \
+        [RESTRICT_FILESYSTEM_ACCESS_LINK_MMAP_ADDR]           = (obj)->links.restrict_fsaccess_mmap_addr,                \
 }
 
 /* proc_mem.force_override= is __ro_after_init. We require "never" because "ptrace" still lets a tracer
@@ -127,9 +124,9 @@ static int proc_mem_can_force_override(void) {
         if (p == MAP_FAILED)
                 return -errno;
 
-        fd = open("/proc/self/mem", O_RDWR|O_CLOEXEC);
+        fd = xopenat(AT_FDCWD, "/proc/self/mem", O_RDWR);
         if (fd < 0) {
-                r = -errno;
+                r = fd;
                 goto finish;
         }
 
@@ -141,7 +138,7 @@ static int proc_mem_can_force_override(void) {
                 r = n > 0 ? 1 : -EIO; /* Nothing written and no error is not a refusal, fail closed. */
 
 finish:
-        (void) munmap(p, page_size());
+        munmap_safe(p, page_size());
         return r;
 }
 
@@ -224,6 +221,27 @@ static int restrict_fsaccess_install_ptrace_filter(Manager *m) {
         return 0;
 }
 
+/* Like the ptrace filter this one survives execve(). */
+static int restrict_fsaccess_install_personality_filter(Manager *m) {
+        int r;
+
+        assert(m);
+
+        if (m->restrict_fsaccess_personality_filter)
+                return 0;
+
+        r = seccomp_restrict_read_implies_exec();
+        if (r == -EOPNOTSUPP)
+                return log_error_errno(r, "bpf-restrict-fsaccess: seccomp support is not available, cannot refuse "
+                                       "READ_IMPLIES_EXEC.");
+        if (r < 0)
+                return log_error_errno(r, "bpf-restrict-fsaccess: Failed to install the personality() seccomp "
+                                       "filter: %m");
+
+        m->restrict_fsaccess_personality_filter = true;
+        return 0;
+}
+
 static int get_root_s_dev(uint32_t *ret) {
         struct stat st;
 
@@ -266,7 +284,7 @@ static int restrict_fsaccess_load_variant(
         }
 
         r = sym_bpf_program__set_autoload(compat ? obj->progs.restrict_fsaccess_bdev_setintegrity
-                                                 : obj->progs.restrict_fsaccess_bdev_setintegrity_compat, false);
+                                                 : obj->progs.restrict_fsaccess_bdev_setintegrity_compat, /* autoload= */ false);
         if (r < 0) {
                 *reterr_load_failed = false;
                 return log_error_errno(r, "bpf-restrict-fsaccess: Failed to disable %s bdev_setintegrity program: %m",
@@ -496,7 +514,8 @@ static const struct {
         uint32_t bss_size;
         size_t n_links;
 } restrict_fsaccess_previous_versions[] = {
-        { 84, RESTRICT_FILESYSTEM_ACCESS_LINK_BPF_GUARD + 1 }, /* v261, v262 */
+        { 84, RESTRICT_FILESYSTEM_ACCESS_LINK_BPRM_CREDS_FOR_EXEC }, /* v261, v262 */
+        { 92, RESTRICT_FILESYSTEM_ACCESS_LINK_MMAP_ADDR },           /* up to bprm_creds_for_exec */
 };
 
 /* Validate that deserialized FDs actually reference our LSM BPF links. A
@@ -609,10 +628,11 @@ int bpf_restrict_fsaccess_setup(Manager *m) {
                         }
                 }
 
-                /* A v261 PID 1 neither checked this nor installed the filter. Enforcement is active already,
-                 * so only complain. */
+                /* A v261 PID 1 neither checked this nor installed the filters, and an older PID 1 may lack
+                 * the personality filter. Enforcement is active already, so only complain. */
                 (void) restrict_fsaccess_check_proc_mem();
                 (void) restrict_fsaccess_install_ptrace_filter(m);
+                (void) restrict_fsaccess_install_personality_filter(m);
 
                 return 0;
         }
@@ -622,6 +642,10 @@ int bpf_restrict_fsaccess_setup(Manager *m) {
                 return r;
 
         r = restrict_fsaccess_install_ptrace_filter(m);
+        if (r < 0)
+                return r;
+
+        r = restrict_fsaccess_install_personality_filter(m);
         if (r < 0)
                 return r;
 
@@ -731,8 +755,13 @@ int bpf_restrict_fsaccess_serialize(Manager *m, FILE *f, FDSet *fds) {
         if (!MANAGER_IS_SYSTEM(m))
                 return 0;
 
-        /* Process state, not policy state: the filter outlives the setting being turned off. */
+        /* Process state, not policy state: the filters outlive the setting being turned off. */
         r = serialize_bool_elide(f, "restrict-fsaccess-ptrace-filter", m->restrict_fsaccess_ptrace_filter);
+        if (r < 0)
+                return r;
+
+        r = serialize_bool_elide(f, "restrict-fsaccess-personality-filter",
+                                 m->restrict_fsaccess_personality_filter);
         if (r < 0)
                 return r;
 

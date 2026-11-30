@@ -13,6 +13,8 @@ typedef enum VmspawnQmpFeatureFlags {
         VMSPAWN_QMP_FEATURE_DISCARD_NO_UNREF = 1u << 1,
 } VmspawnQmpFeatureFlags;
 
+typedef struct VmspawnMemory VmspawnMemory;
+
 typedef struct VmspawnQmpBridge {
         QmpClient *qmp;
         Hashmap *pending_jobs;         /* blockdev-create continuations */
@@ -24,7 +26,9 @@ typedef struct VmspawnQmpBridge {
         qmp_event_callback_t event_callback;  /* receives the events the bridge doesn't consume itself */
         void *event_userdata;
         VmspawnQmpFeatureFlags features;
+        VmspawnMemory *memory;
         bool setup_done;
+        bool reset_pending;            /* boot-time system_reset sent, RESET event not seen yet */
         bool scsi_controller_created;  /* virtio-scsi-pci has been device_add'd */
 } VmspawnQmpBridge;
 
@@ -44,8 +48,10 @@ int vmspawn_qmp_init(VmspawnQmpBridge **ret, int fd, sd_event *event);
  * are consumed by vmspawn_qmp_setup_drives(). */
 int vmspawn_qmp_probe_features(VmspawnQmpBridge *bridge);
 
-/* Phase 3: Resume vCPUs. All commands are async — responses arrive during sd_event_loop(). */
-int vmspawn_qmp_start(VmspawnQmpBridge *bridge);
+/* Phase 3: Wait for device setup to complete, optionally reset the machine so that the boot-time
+ * devices appear cold-plugged, then resume vCPUs. The resume reply and all later commands are
+ * async — responses arrive during sd_event_loop(). */
+int vmspawn_qmp_start(VmspawnQmpBridge *bridge, bool reset_machine);
 
 typedef enum QmpDriveFlags {
         QMP_DRIVE_BLOCK_DEVICE     = 1u << 0,
@@ -177,3 +183,6 @@ int vmspawn_qmp_replace_block_device(
                 const char *id,
                 int fd,
                 QmpDriveFlags fd_flags);
+
+/* Translate a QMP async completion into a varlink error reply */
+int vmspawn_qmp_reply_error(sd_varlink *link, const char *error_desc, int error);

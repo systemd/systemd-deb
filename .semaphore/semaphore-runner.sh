@@ -7,7 +7,7 @@ set -o pipefail
 DISTRO="${DISTRO:-ubuntu}"
 RELEASE="${RELEASE:-resolute}"
 PKG_URL="${PKG_URL:-https://github.com/systemd/systemd-deb.git}"
-BRANCH="${BRANCH:-ci/v262-stable}"
+BRANCH="${BRANCH:-deb/main}"
 ARCH="${ARCH:-amd64}"
 CONTAINER="${RELEASE}-${ARCH}"
 CACHE_DIR=/var/tmp

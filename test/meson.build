@@ -72,6 +72,13 @@ if want_tests != 'false' and conf.get('HAVE_BLKID') == 1
              args : exe.full_path(),
              depends : exe,
              suite : 'boot')
+
+        test('test-bootctl-install',
+             files('test-bootctl-install.sh'),
+             args : [exe.full_path(),
+                     bootlibdir],
+             depends : exe,
+             suite : 'boot')
 endif
 
 ############################################################
@@ -131,6 +138,16 @@ if want_tests != 'false'
                 link_abi_targets += exe
         endforeach
 
+        if have_rust
+                test('test-cli-parity',
+                     files('test-cli-parity.sh'),
+                     args : [executables_by_name['test-cli-c'].full_path(),
+                             executables_by_name['test-cli-rust'].full_path()],
+                     depends : [executables_by_name['test-cli-c'], executables_by_name['test-cli-rust']],
+                     env : test_env,
+                     suite : 'rust')
+        endif
+
         if conf.get('BUILD_MODE_DEVELOPER') == 1
                 test('test-link-abi',
                      files('test-link-abi.py'),
@@ -139,6 +156,37 @@ if want_tests != 'false'
                      suite : 'dist',
                      timeout : 120)
         endif
+endif
+
+############################################################
+
+if want_tests != 'false'
+        # ukify is a Python script and the mount helpers implement the mount(8) interface, so they
+        # cannot be introspected. systemd does not list its init alias among its names, and the
+        # .standalone variants would not find their own name in the output either.
+        introspect_cli_exclude = [
+                'ukify',
+                'mount.ddi',
+                'mount.mstack',
+                'mount.storage',
+                'init',
+        ]
+
+        introspect_cli_programs = []
+        foreach exec : install_programs
+                name = fs.name(exec.full_path())
+                if name in introspect_cli_exclude or name.endswith('.standalone')
+                        continue
+                endif
+                introspect_cli_programs += exec
+        endforeach
+
+        test('test-introspect-cli',
+             files('test-introspect-cli.sh'),
+             args : introspect_cli_programs,
+             depends : introspect_cli_programs,
+             suite : 'dist',
+             timeout : 300)
 endif
 
 ############################################################
@@ -168,6 +216,25 @@ if want_tests != 'false' and 'systemd-fstab-generator' in executables_by_name
 endif
 if install_tests
         install_data(test_fstab_generator_sh,
+                     install_mode : 'rwxr-xr-x',
+                     install_dir : unittestsdir)
+endif
+
+############################################################
+
+test_veritysetup_generator_sh = files('test-veritysetup-generator.sh')
+if want_tests != 'false' and 'systemd-veritysetup-generator' in executables_by_name
+        exe = executables_by_name.get('systemd-veritysetup-generator')
+        test('test-veritysetup-generator',
+             test_veritysetup_generator_sh,
+             # https://github.com/mesonbuild/meson/issues/2681
+             args : exe.full_path(),
+             env : test_env,
+             depends : exe,
+             suite : 'veritysetup')
+endif
+if install_tests and 'systemd-veritysetup-generator' in executables_by_name
+        install_data(test_veritysetup_generator_sh,
                      install_mode : 'rwxr-xr-x',
                      install_dir : unittestsdir)
 endif

@@ -157,7 +157,7 @@ static int mdns_maintenance_query(sd_event_source *s, uint64_t usec, void *userd
         return 0;
 }
 
-int dns_add_new_service(DnsServiceBrowser *sb, DnsResourceRecord *rr, int owner_family, int ifindex, usec_t until) {
+static int dns_add_new_service(DnsServiceBrowser *sb, DnsResourceRecord *rr, int owner_family, int ifindex, usec_t until) {
         _cleanup_(dnssd_discovered_service_unrefp) DnssdDiscoveredService *s = NULL;
         int r;
 
@@ -255,7 +255,7 @@ static DnssdDiscoveredService* dnssd_discovered_service_free(DnssdDiscoveredServ
 
 DEFINE_TRIVIAL_REF_UNREF_FUNC(DnssdDiscoveredService, dnssd_discovered_service, dnssd_discovered_service_free);
 
-int mdns_service_update(DnssdDiscoveredService *service, DnsResourceRecord *rr, usec_t t, usec_t until) {
+static int mdns_service_update(DnssdDiscoveredService *service, DnsResourceRecord *rr, usec_t until) {
         assert(service);
         assert(rr);
 
@@ -307,7 +307,6 @@ int dns_service_match_and_update(
                 int ifindex,
                 usec_t until) {
 
-        usec_t t = now(CLOCK_BOOTTIME);
         int r;
 
         /* Check if a discovered service matching the given resource record, owner family, and ifindex exists
@@ -325,7 +324,7 @@ int dns_service_match_and_update(
                         return 1;
 
                 if (service->until < until)
-                        mdns_service_update(service, rr, t, until);
+                        mdns_service_update(service, rr, until);
 
                 return 1;
         }
@@ -387,7 +386,7 @@ void dns_browse_services_purge(Manager *m, int family) {
         }
 }
 
-int mdns_manage_services_answer(DnsServiceBrowser *sb, DnsAnswer *answer, int owner_family) {
+static int mdns_manage_services_answer(DnsServiceBrowser *sb, DnsAnswer *answer, int owner_family) {
         DnsAnswerItem *item;
         _cleanup_(sd_json_variant_unrefp) sd_json_variant *array = NULL;
         int r;
@@ -679,7 +678,7 @@ int mdns_notify_browsers_unsolicited_updates(Manager *m, DnsAnswer *answer, int 
 
         HASHMAP_FOREACH(sb, m->dns_service_browsers) {
 
-                r = dns_answer_match_key(answer, sb->key, NULL);
+                r = dns_answer_match_key(answer, sb->key, /* ret_flags= */ NULL);
                 if (r < 0)
                         return log_error_errno(
                                         r,
@@ -744,7 +743,7 @@ static int mdns_next_query_schedule(sd_event_source *s, uint64_t usec, void *use
                  * RFC 6762 Section 5.2 outlines timing requirements for continuous queries. */
                 sb->flags |= SD_RESOLVED_QUERY_CONTINUOUS;
 
-                r = dns_query_new(sb->manager, &q, sb->question_utf8, sb->question_idna, NULL, sb->ifindex, sb->flags);
+                r = dns_query_new(sb->manager, &q, sb->question_utf8, sb->question_idna, /* question_bypass= */ NULL, sb->ifindex, sb->flags);
                 if (r < 0)
                         return log_error_errno(r, "Failed to create new DNS query: %m");
 
@@ -828,13 +827,11 @@ int dns_subscribe_browse_service(
 
         assert(m);
         assert(link);
+        assert(ifindex >= 0);
 
         /* Refuse multiple requests. */
         if (hashmap_contains(m->dns_service_browsers, link))
                 return -EBUSY;
-
-        if (ifindex < 0)
-                return sd_varlink_error_invalid_parameter_name(link, "ifindex");
 
         if (ifindex == 0)
                 log_debug("BrowseServices: browsing all mDNS interfaces");
