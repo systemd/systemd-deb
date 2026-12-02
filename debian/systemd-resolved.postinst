@@ -18,6 +18,18 @@ _adopt_conffile() {
     fi
 }
 
+_keep_mdns_configuration() {
+    if [ "$(readlink ${DPKG_ROOT}/etc/systemd/resolved.conf.d/00-disable-mdns.conf)" = "/dev/null" ]; then
+        mkdir -p ${DPKG_ROOT}/etc/systemd/resolved.conf.d
+        cat > ${DPKG_ROOT}/etc/systemd/resolved.conf.d/00-enable-mdns.conf << EOF
+# Created automatically by systemd-resolved.postinst
+[Resolve]
+MulticastDNS=yes
+EOF
+        rm -f "${DPKG_ROOT}/etc/systemd/resolved.conf.d/00-disable-mdns.conf"
+    fi
+}
+
 
 if [ "$1" = configure ] && [ -z "$2" ]; then
     _adopt_conffile "${DPKG_ROOT}/etc/systemd/resolved.conf" systemd-resolved
@@ -33,6 +45,10 @@ if [ "$1" = configure ] && dpkg --compare-versions "$2" lt 251.4-2; then
         fi
         ln -sf ../run/systemd/resolve/stub-resolv.conf "${DPKG_ROOT}/etc/resolv.conf" || echo "Cannot install symlink from /etc/resolv.conf to ../run/systemd/resolve/stub-resolv.conf"
     fi
+fi
+
+if [ "$1" = configure ] && dpkg --compare-versions "$2" lt 263~rc1-2; then
+    _keep_mdns_configuration
 fi
 
 #DEBHELPER#
