@@ -1,3 +1,20 @@
+systemd (263~rc1-2) unstable; urgency=medium
+
+  [ Zhang Hua ]
+  * d/systemd.install: Restore <pkg.systemd.upstream> for etc.conf and root.conf.
+    (Closes: #1156108)
+
+  [ Nick Rosbrook ]
+  * debian/NEWS: add note about mDNS drop-in removal (Closes: #1156139)
+  * d/systemd-resolved.postinst: try to keep previous mDNS config across upgrade.
+    Add a postinst check to see if the system had masked
+    resolved.conf.d/00-disable-mdns.conf, effectively enabling mDNS.
+    If so, create a drop-in resolved.conf.d/00-enable-mdns.conf to
+    maintain that configuration since mDNS is now disabled with build
+    option, not a drop-in.
+
+ -- Nick Rosbrook <enr0n@ubuntu.com>  Wed, 02 Dec 2026 09:31:10 -0500
+
 systemd (263~rc1-1) unstable; urgency=medium
 
   [ Nick Rosbrook ]
