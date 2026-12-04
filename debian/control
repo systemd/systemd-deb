@@ -182,9 +182,12 @@ Conflicts: systemd (<< 262.1-2~),
 Description: systemd container/nspawn tools
  This package provides systemd's tools for nspawn and container/VM management:
   * systemd-nspawn
+  * systemd-vmspawn
   * systemd-machined and machinectl
-  * systemd-importd
+  * systemd-importd and importctl
   * systemd-portabled and portablectl
+  * systemd-sysupdate
+  * systemd-dissect
 
 Package: systemd-journal-remote
 Build-Profiles: <!stage1>
