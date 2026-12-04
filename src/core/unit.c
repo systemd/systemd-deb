@@ -529,6 +529,15 @@ void unit_add_to_gc_queue(Unit *u) {
         u->in_gc_queue = true;
 }
 
+static bool unit_has_untracked_bus_clients(Unit *u) {
+        assert(u);
+
+        /* While the API bus is being set up, the subscribers and the clients referencing the unit that we
+         * deserialized aren't tracked again yet, see api_bus_instance_id_reply(). */
+        return u->manager->api_bus && !u->manager->api_bus_ready &&
+                (!strv_isempty(u->manager->subscribed_as_strv) || !strv_isempty(u->deserialized_refs));
+}
+
 void unit_add_to_dbus_queue(Unit *u) {
         assert(u);
         assert(u->type != _UNIT_TYPE_INVALID);
@@ -539,6 +548,7 @@ void unit_add_to_dbus_queue(Unit *u) {
         /* Shortcut things if nobody cares */
         if (sd_bus_track_count(u->manager->subscribed) <= 0 &&
             sd_bus_track_count(u->bus_track) <= 0 &&
+            !unit_has_untracked_bus_clients(u) &&
             set_isempty(u->manager->private_buses) &&
             !u->varlink_unit_change) {
                 u->sent_dbus_new_signal = true;
@@ -1387,7 +1397,8 @@ int unit_add_exec_dependencies(Unit *u, ExecContext *c) {
         } else if (IN_SET(c->std_output, EXEC_OUTPUT_JOURNAL, EXEC_OUTPUT_JOURNAL_AND_CONSOLE,
                                          EXEC_OUTPUT_KMSG, EXEC_OUTPUT_KMSG_AND_CONSOLE) ||
                    IN_SET(c->std_error,  EXEC_OUTPUT_JOURNAL, EXEC_OUTPUT_JOURNAL_AND_CONSOLE,
-                                         EXEC_OUTPUT_KMSG, EXEC_OUTPUT_KMSG_AND_CONSOLE)) {
+                                         EXEC_OUTPUT_KMSG, EXEC_OUTPUT_KMSG_AND_CONSOLE) ||
+                   exec_context_tty_graceful_on_console(c)) { /* may fall back to the journal */
 
                 r = unit_add_dependency_by_name(u, UNIT_AFTER, SPECIAL_JOURNALD_SOCKET, /* add_reference= */ true, UNIT_DEPENDENCY_FILE);
                 if (r < 0)
