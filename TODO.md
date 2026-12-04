@@ -145,6 +145,10 @@ SPDX-License-Identifier: LGPL-2.1-or-later
 
 ## Features
 
+- wherever we parse a file access mode complain loudly about access modes with
+  "negative" group member masks. i.e. if the "g" part has fewer privs than the
+  "o" part. similra. if "u" has fewer privs than the g or o part.
+
 - Maybe replace the getpid() anti-fork checks in sd-bus and similar with a
   MADV_WIPEONFORK page.
 
@@ -164,8 +168,8 @@ SPDX-License-Identifier: LGPL-2.1-or-later
   a 32bit param
 
 - in unit files add a new knob RestartKillSignal= for configuring an
-  alternative signal to send instead of KillSignal= if a start job is qeueued
-  alrady. REstartTimeoutSec= that applies here.
+  alternative signal to send instead of KillSignal= if a start job is queued
+  already. REstartTimeoutSec= that applies here.
 
 - service health varlink dir, per-service policy on what should happen if
   varlink dir fails: reboot, count down vpick, invalidat whole system

@@ -365,6 +365,30 @@ CHANGES WITH 263 in spe:
           Since units might have relied on it nonetheless, this bugfix is
           listed here as an incompatible change.
 
+        * RestrictNamespaces= now blocks every method that causes the kernel
+          to create a mount namespace when "mnt" is not allowed. This includes
+          the creation of detached mounts with the fsmount() syscall. Services
+          that perform mount operations with the new mount API will need to
+          allow the creation of mount namespaces by adding
+          RestrictNamespaces=mnt to their unit file. systemd-importd.service is
+          one such service and has been updated accordingly.
+
+        * The meson options -Dagetty-path=, -Dkexec-path=, -Dkmod-path=,
+          -Dloadkeys-path=, -Dquotacheck-path=, -Dquotaon-path= and
+          -Dsetfont-path= have been deprecated and are ignored. They will be
+          removed in a future release. The respective binaries are now looked
+          up at runtime from the exec search path instead of being
+          hardcoded at build time.
+
+        * The systemd-stable repository has been archived. All supported stable
+          branches are now available in the main repo.
+
+        * The k and K lines in tmpfiles.d now apply file capability changes
+          in order, as specified by cap_text_formats(7). An "=" assignment
+          replaces the flags for the named capabilities instead of retaining
+          flags set by an earlier clause. Multiple actions on the same
+          capabilities, such as "cap_net_bind_service+p-i", are now accepted.
+
         Changes in the system and service manager:
 
         * The [Unit] section gained Tags=, a space-separated list of labels
@@ -467,6 +491,13 @@ CHANGES WITH 263 in spe:
           AF_INET/AF_INET6 sockets, and ignored for AF_UNIX, AF_VSOCK, …
           sockets of the same unit.
 
+        * New StandardInput=tty-graceful mode, which works like
+          StandardInput=tty if there is a usable console or TTYPath= is set
+          explicitly; otherwise it falls back to connecting standard input to
+          /dev/null and standard output/error to the journal. This is useful
+          for programs that interact with the user if possible, but have a
+          non-interactive fallback.
+
         New pseudo TTY broker:
 
         * The new experimental systemd-ptybrokerd service allocates pseudo TTYs
@@ -537,6 +568,12 @@ CHANGES WITH 263 in spe:
         * The hwdb now accepts \# for a literal "#" in a match or property
           value. The new ID_BLOCK_IO_TIMEOUT_MS property sets the I/O timeout
           of a whole disk.
+
+        * udev now automatically authorizes newly connected Thunderbolt and
+          USB4 devices when the domain uses the "user" security level and has
+          IOMMU DMA protection enabled. This makes keyboards and storage
+          behind a dock available in the initrd without waiting for boltd.
+          Authorization on systems without this protection is unchanged.
 
         Changes in systemd-networkd:
 
@@ -711,6 +748,10 @@ CHANGES WITH 263 in spe:
           is BSD mtree for output. See systemd-manifest(1) and
           https://uapi-group.org/specifications/specs/file_manifest/.
 
+        * The shared MIME database now recognizes Uapi16Manifest files and
+          files with the .Uapi16Manifest suffix as
+          "application/vnd.uapi.16.manifest".
+
         * systemd-repart --manifest=yes writes a manifest of the file system
           tree populated in each partition. --manifest-gpt=yes
           describes the whole disk image and the location, size, type and
@@ -824,6 +865,11 @@ CHANGES WITH 263 in spe:
           preparing PCR policies for offline signing. "ukify completion"
           generates completion scripts for bash and zsh.
 
+        * systemd-stub now reserves space in its PE header for 512 additional
+          sections by default, up from 120. This lets a single UKI carry
+          device trees for more arm64 systems without rebuilding the stub
+          with a larger -Defi-stub-extra-sections= value.
+
         * DeviceTrees referenced directly by the "devicetree" field of Boot
           Loader Specification Type #1 entries (i.e. not DeviceTree addons)
           are now measured into PCR 12 as tagged events. Such DeviceTrees are
@@ -840,6 +886,12 @@ CHANGES WITH 263 in spe:
           root file system. This allows customization of a signed, immutable
           image. The new --key= switch can include X.509 certificates for
           systemd-keyring-setup in the addon.
+
+        * systemd-firstboot.service now works on systems without a usable
+          console. Previously it failed to start there, so settings passed in
+          via credentials were not applied. If systemd.firstboot= is not set,
+          it now behaves as with systemd.firstboot=headless on such systems. An
+          explicit systemd.firstboot=yes still requires a console.
 
         * "systemd-creds make-addon" wraps a plaintext system credential in
           a PE addon for systemd-stub. It is also available as the Varlink
@@ -870,6 +922,10 @@ CHANGES WITH 263 in spe:
 
         * Signed TPM2 PCR policies can now use ECDSA keys in addition to
           RSA keys.
+
+        * TPM2 device auto-detection now honours $SYSTEMD_TPM2_DEVICE.
+          For example, systemd-cryptenroll can use a specific device node
+          or a software TPM selected with "swtpm:path=/run/swtpm/sock".
 
         * systemd-pcrlock can now build policies with more than eight
           alternative values for a PCR. Nested PolicyOR branches allow up
@@ -927,6 +983,11 @@ CHANGES WITH 263 in spe:
           uses QEMU's host-side UEFI variable store. On Intel TDX guests
           booted directly into Linux, credentials are now passed in the
           measured initrd, as on AMD SEV-SNP guests.
+
+        * Where SMBIOS is available, systemd-vmspawn now sets the Type 1
+          product family to "systemd-vmspawn". Linux guests can read it from
+          /sys/class/dmi/id/product_family to identify the launcher. The
+          manufacturer and product name retain their QEMU defaults.
 
         * systemd-vmspawn --extra-drive= accepts a "ro:" prefix. Read-only
           extra drives may also be used with --ephemeral. The temporary
@@ -989,26 +1050,26 @@ CHANGES WITH 263 in spe:
         * A new service systemd-keyring-setup.service has been added that
           enrolls X.509 certificates into the kernel's .dm-verity, .fs-verity
           and .bpf keyrings early during boot, and seals the keyrings
-          afterwards. The certificates are read from the File Hierarchy for
-          the Verification of OS Artifacts (VOA), i.e. from /etc/voa/,
-          /run/voa/, /usr/local/share/voa/ and /usr/share/voa/, or may be
-          passed in as keyring-setup.* system credentials. This allows the
-          kernel to verify signed dm-verity volumes, fs-verity files and BPF
-          programs with certificates provided by the OS vendor or the local
-          administrator, without rebuilding the kernel or enrolling keys into
-          the firmware. Note that the kernel seals the .dm-verity and .bpf
-          keyrings while they are still empty, unless
-          dm_verity.keyring_unsealed=1 or bpf.keyring_unsealed=1 is specified
-          on the kernel command line, respectively. The service is enabled
-          statically whenever it is built, and is considered experimental for
-          now. See
-          systemd-keyring-setup.service(8) and
+          afterwards. The certificates are read from the File Hierarchy for the
+          Verification of OS Artifacts (VOA), i.e. from /etc/voa/, /run/voa/,
+          /usr/local/share/voa/ and /usr/share/voa/, or may be passed in as
+          keyring-setup.* system credentials. This allows the kernel to verify
+          signed dm-verity volumes, fs-verity files, and BPF programs with
+          certificates provided by the OS vendor or the local administrator,
+          without rebuilding the kernel or enrolling keys into the firmware.
+          Note that the kernel seals the .dm-verity and .bpf keyrings while
+          they are still empty, unless dm_verity.keyring_unsealed=1 or
+          bpf.keyring_unsealed=1 is specified on the kernel command line,
+          respectively. See systemd-keyring-setup.service(8) and
           https://uapi-group.org/specifications/specs/file_hierarchy_for_the_verification_of_os_artifacts/
           for details.
 
           systemd-keyring-setup is the first systemd component written in
           Rust, and is hence only built if Rust support is enabled with the
           new -Drust= build option.
+
+          The service is considered experimental for now. It is enabled by
+          default via presets, both on the host and in the initrd.
 
         Changes in systemd-cryptsetup and systemd-cryptenroll:
 
@@ -1175,15 +1236,16 @@ CHANGES WITH 263 in spe:
           local CPU supports.
 
         Contributions from: 9Lukas5, Achill Gilgenast, Adrian Reber,
-        Adrian Vovk, Alberto Planas, Alexandru N. Onea, Alonso Matos,
-        Alvaro Leiva Geisse, Amogh Gurudatta, Andrew Halaney, Ankit Paudel,
-        Anton Skorup, Anton Tiurin, Ard Biesheuvel, Armaan Sandhu, AryanTikam,
-        Avi Weiss, Axel Rasmussen, Ayoub Zaki, Bertrand Jacquin, Birk Skyum,
-        Chris Coulson, Chris Down, Christian Brauner, Christian Glombek,
-        Christian Hesse, Christopher Head, Claude Opus 5, Daan De Meyer,
-        Daniel Monteiro, Daniel Nylander, Daniel Rodríguez Fernández,
-        Daniel Rusek, Daniel Sedlak, Daniel Tang, David Härdeman,
-        David Strauss, David Tardon, David Woodhouse, DavidVB10, Davis Rollman,
+        Adrian Vovk, Alberto Planas, Alexandru N. Onea, Alexey Stupnikov,
+        Alonso Matos, Alvaro Leiva Geisse, Amogh Gurudatta, Andrew Halaney,
+        Ankit Paudel, Anton Skorup, Anton Tiurin, Ard Biesheuvel,
+        Armaan Sandhu, AryanTikam, Avi Weiss, Axel Rasmussen, Ayoub Zaki,
+        Bertrand Jacquin, Birk Skyum, BlackCube, Chris Coulson, Chris Down,
+        Christian Brauner, Christian Glombek, Christian Hesse,
+        Christopher Head, Claude Opus 5, Daan De Meyer, Daniel Monteiro,
+        Daniel Nylander, Daniel Rodríguez Fernández, Daniel Rusek,
+        Daniel Sedlak, Daniel Tang, David Härdeman, David Strauss,
+        David Tardon, David Woodhouse, DavidVB10, Davis Rollman, Dickson,
         Dimitri Daskalakis, Duncan Overbruck, Dustin Kirkland, Ege Ecevit,
         Egor Ignatov, Eisuke Imaizumi, Eisuke Kawashima, Eric Boucher,
         Erlend Jacobsen, Etienne Cordonnier, Everton de Matos, Fiona Klute,
@@ -1199,28 +1261,29 @@ CHANGES WITH 263 in spe:
         Lars Sjöstrom, Lennart Poettering,
         LevitatingBusinessMan (Rein Fernhout), Lil Clanky, Luca Boccassi,
         Luca Weiss, Maciej Lech, Maciej Szeptuch, Mahdi Shariat, Manuel,
-        Marija Grineviciute, Markus Göllnitz, Martin Pitt, Matthias Klumpp,
-        Max Chernoff, Michael Vogt, Mohamed Fall, Mohit Mishra, MshBidb,
-        Muhammed Sariyildiz, Nandakumar Raghavan, Nayyar, Nick, Nick Rosbrook,
-        Nico Brailovsky, Nikolaus Rath, Noa, Nolan Woods, Parth Gorde,
-        Pat Riehecky, Paul Meyer, Philip Withnall, Prachi Jha, Priit Jõerüüt,
-        Pétur Ingi Egilsson, Raito Bezarius, Reilly Brogan, Ricardo Branco,
-        Ricardo Ribalda, Ricardo Salveti, Rihards Prieditis, Rime,
-        Robert Beckett, Rodrigo Campos, Roman Perehonchuk, Roy-Magne Mo,
-        Sebastian Wick, SecretLUL, Semyon, Sergey Tiraspolsky, Shihao Ren,
-        Simon Pilkington, Simon de Vlieger, SimonBits, Siteshwar Vashisht,
-        Skye Soss, Taha Yerdelen, Tarek Abu-Hariri, Thorsten Kukuk,
+        Marija Grineviciute, Mario Limonciello (AMD), Markus Göllnitz,
+        Martin Pitt, Matthias Klumpp, Max Chernoff, Michael Vogt, Mohamed Fall,
+        Mohit Mishra, MshBidb, Muhammed Sariyildiz, Nandakumar Raghavan,
+        Nayyar, Nick, Nick Rosbrook, Nico Brailovsky, Nikolaus Rath, Noa,
+        Nolan Woods, Parth Gorde, Pat Riehecky, Paul Meyer, Philip Withnall,
+        Prachi Jha, Priit Jõerüüt, Pétur Ingi Egilsson, Raito Bezarius,
+        Reilly Brogan, Ricardo Branco, Ricardo Ribalda, Ricardo Salveti,
+        Rihards Prieditis, Rime, Robert Beckett, Rodrigo Campos,
+        Roman Perehonchuk, Roy-Magne Mo, Sebastian Wick, SecretLUL, Semyon,
+        Sergey Tiraspolsky, Shan Rizvi, Shihao Ren, Simon Pilkington,
+        Simon de Vlieger, SimonBits, Siteshwar Vashisht, Skye Soss,
+        Stephan Lipp, Taha Yerdelen, Tarek Abu-Hariri, Thorsten Kukuk,
         Timo Rothenpieler, Tobias Hunger, Tobias Klauser, Tom Langwaldt,
-        Totoro, Valentin Lefebvre, WavJaby, Wei-Lun Li, Wejdene Smida,
-        WilliButz, Xinyu Yu, Yu Watanabe, Zbigniew Jędrzejewski-Szmek,
-        abdurrafay3, alegru, b84330808, bilkoua, cksrb63, dongshengyuan,
-        flixman, flo-at-work, hsu zangmen, iacopo, khromenokroman, leafcompost,
-        lucia-huang7, miffe, mscherer, nikhilnrr, nikstur, noxiouz, ooonea,
-        r-vdp, rashidmya, ravindu644, rudy-07, smalltownswot, theogeff,
-        ujo4eva, umutcagand, venkatchalla06, vidir-semaphor, whoiskamchatka,
-        xinlongchen, zaidoon, zouge666
+        Totoro, Valentin David, Valentin Lefebvre, WavJaby, Wei-Lun Li,
+        Wejdene Smida, WilliButz, Xinyu Yu, Yu Watanabe,
+        Zbigniew Jędrzejewski-Szmek, abdurrafay3, alegru, b84330808, bilkoua,
+        cksrb63, dongshengyuan, flixman, flo-at-work, hsu zangmen, iacopo,
+        khromenokroman, leafcompost, lucia-huang7, miffe, mscherer, nikhilnrr,
+        nikstur, noxiouz, ooonea, r-vdp, rashidmya, ravindu644, rudy-07,
+        smalltownswot, theogeff, ujo4eva, umutcagand, venkatchalla06,
+        vidir-semaphor, whoiskamchatka, xinlongchen, zaidoon, zouge666
 
-        — Edinburgh, 2026/11/26
+        — Edinburgh, 2026/12/03
 
 CHANGES WITH 262:
 
