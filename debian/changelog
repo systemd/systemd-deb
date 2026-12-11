@@ -1,3 +1,14 @@
+systemd (263~rc3-1) unstable; urgency=medium
+
+  * Update upstream source from tag 'upstream/263_rc3'
+    Update to upstream version '263~rc3'
+    with Debian dir e8f7a7aaa0c50df0f34738ce768723222f687240
+  * d/systemd-container.manpages: install new man pages
+  * d/libsystemd0.symbols: add new symbols
+  * Add gpg recommends to systemd-container
+
+ -- Nick Rosbrook <enr0n@ubuntu.com>  Fri, 11 Dec 2026 12:28:27 -0500
+
 systemd (263~rc2-1) unstable; urgency=medium
 
   * Update upstream source from tag 'upstream/263_rc2'
