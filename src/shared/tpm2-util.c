@@ -5328,25 +5328,23 @@ static int find_signature(
         /* Now iterate through all signatures known for this bank */
         JSON_VARIANT_ARRAY_FOREACH(i, b) {
                 _cleanup_free_ void *fpj_data = NULL, *polj_data = NULL;
-                const char *refj_data = NULL;
                 struct {
                         sd_json_variant *pcrs;
                         sd_json_variant *pkfp;
-                        sd_json_variant *ref;
+                        const char *ref;
                         sd_json_variant *pol;
                         sd_json_variant *sig;
                 } e = {};
-                sd_json_variant *maskj, *fpj, *sigj, *polj, *refj;
                 size_t fpj_size, polj_size;
                 uint32_t parsed_mask;
 
                 /* The fields are decoded below in order, and only as far as the entry matches */
                 static const sd_json_dispatch_field dispatch_table[] = {
-                        { "pcrs", _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_variant_noref, voffsetof(e, pcrs), 0 },
-                        { "pkfp", _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_variant_noref, voffsetof(e, pkfp), 0 },
-                        { "ref",  _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_variant_noref, voffsetof(e, ref),  0 },
-                        { "pol",  _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_variant_noref, voffsetof(e, pol),  0 },
-                        { "sig",  _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_variant_noref, voffsetof(e, sig),  0 },
+                        { "pcrs", SD_JSON_VARIANT_ARRAY,  sd_json_dispatch_variant_noref, voffsetof(e, pcrs), 0 },
+                        { "pkfp", SD_JSON_VARIANT_STRING, sd_json_dispatch_variant_noref, voffsetof(e, pkfp), 0 },
+                        { "ref",  SD_JSON_VARIANT_STRING, sd_json_dispatch_const_string,  voffsetof(e, ref),  0 },
+                        { "pol",  SD_JSON_VARIANT_STRING, sd_json_dispatch_variant_noref, voffsetof(e, pol),  0 },
+                        { "sig",  SD_JSON_VARIANT_STRING, sd_json_dispatch_variant_noref, voffsetof(e, sig),  0 },
                         {}
                 };
 
@@ -5358,11 +5356,10 @@ static int find_signature(
                         return log_debug_errno(r, "Failed to parse bank data element: %m");
 
                 /* Check if the PCR mask matches our expectations */
-                maskj = e.pcrs;
-                if (!maskj)
+                if (!e.pcrs)
                         continue;
 
-                r = tpm2_parse_pcr_json_array(maskj, &parsed_mask);
+                r = tpm2_parse_pcr_json_array(e.pcrs, &parsed_mask);
                 if (r < 0)
                         return log_debug_errno(r, "Failed to parse JSON PCR mask");
 
@@ -5370,34 +5367,25 @@ static int find_signature(
                         continue; /* Not for this PCR mask */
 
                 /* Then check if this is for the public key we operate with */
-                fpj = e.pkfp;
-                if (!fpj)
+                if (!e.pkfp)
                         continue;
 
-                r = sd_json_variant_unhex(fpj, &fpj_data, &fpj_size);
+                r = sd_json_variant_unhex(e.pkfp, &fpj_data, &fpj_size);
                 if (r < 0)
                         return log_debug_errno(r, "Failed to decode fingerprint in JSON data: %m");
 
                 if (memcmp_nn(fp, fp_size, fpj_data, fpj_size) != 0)
                         continue; /* Not for this public key */
 
-                refj = e.ref;
-                if (refj) {
-                        refj_data = sd_json_variant_string(refj);
-                        if (!refj_data)
-                                return log_debug_errno(SYNTHETIC_ERRNO(EINVAL), "Policy reference is not a string.");
-                }
-
-                if (!streq_ptr(policy_ref, refj_data))
+                if (!streq_ptr(policy_ref, e.ref))
                         continue;
 
                 /* Finally, check if this is for the PCR policy we expect this to be */
-                polj = e.pol;
-                if (!polj)
+                if (!e.pol)
                         continue;
 
                 if (policy) {
-                        r = sd_json_variant_unhex(polj, &polj_data, &polj_size);
+                        r = sd_json_variant_unhex(e.pol, &polj_data, &polj_size);
                         if (r < 0)
                                 return log_debug_errno(r, "Failed to decode policy hash JSON data: %m");
 
@@ -5406,14 +5394,13 @@ static int find_signature(
                 }
 
                 /* This entry matches all our expectations, now return the signature included in it */
-                sigj = e.sig;
-                if (!sigj)
+                if (!e.sig)
                         continue;
 
                 if (!ret_signature)
                         return 0;
 
-                return sd_json_variant_unbase64(sigj, ret_signature, ret_signature_size);
+                return sd_json_variant_unbase64(e.sig, ret_signature, ret_signature_size);
         }
 
         return log_debug_errno(SYNTHETIC_ERRNO(ENOSTR), "Couldn't find signature for this PCR bank, PCR index and public key.");
@@ -8235,11 +8222,17 @@ int tpm2_unseal(Tpm2Context *c,
                 return log_debug_errno(SYNTHETIC_ERRNO(EINVAL), "Number of provided known policy hashes (%zu) does not match policy requirements (%zu or 0).", n_known_policy_hash, n_shards);
 
         /* Older code did not save the pcr_bank, and unsealing needed to detect the best pcr bank to use,
-         * so we need to handle that legacy situation. Use the legacy variant, which only ever picks SHA256 or SHA1. */
+         * so we need to handle that legacy situation. Use the legacy variant, which only ever picks SHA256 or SHA1.
+         * Enrollments without PCRs don't save the bank either. For them the bank does not enter the policy, so
+         * skip the detection, which fails if the firmware reports neither SHA256 nor SHA1, e.g. only SHA384. */
         if (pcr_bank == UINT16_MAX) {
-                r = tpm2_get_best_pcr_bank_legacy(c, hash_pcr_mask|pubkey_pcr_mask, &pcr_bank);
-                if (r < 0)
-                        return r;
+                if ((hash_pcr_mask|pubkey_pcr_mask) == 0)
+                        pcr_bank = 0;
+                else {
+                        r = tpm2_get_best_pcr_bank_legacy(c, hash_pcr_mask|pubkey_pcr_mask, &pcr_bank);
+                        if (r < 0)
+                                return r;
+                }
         }
 
         _cleanup_(tpm2_handle_freep) Tpm2Handle *primary_handle = NULL;
