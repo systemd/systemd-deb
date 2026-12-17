@@ -1,3 +1,11 @@
+systemd (263-1) unstable; urgency=medium
+
+  * Update upstream source from tag 'upstream/263'
+    Update to upstream version '263'
+    with Debian dir 9d78bb4674c0ffdcdc53566c9c1528a70c98bedb
+
+ -- Nick Rosbrook <enr0n@ubuntu.com>  Thu, 17 Dec 2026 10:53:41 -0500
+
 systemd (263~rc3-1) unstable; urgency=medium
 
   * Update upstream source from tag 'upstream/263_rc3'
