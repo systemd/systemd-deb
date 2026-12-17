@@ -24,12 +24,12 @@ SPDX-License-Identifier: LGPL-2.1-or-later
 15. [FINAL] Close the github milestone and open a new one (https://github.com/systemd/systemd/milestones)
 16. "Draft" a new release on github (https://github.com/systemd/systemd/releases/new), mark "This is a pre-release" if appropriate.
 17. Check that announcement to systemd-devel, with a copy&paste from NEWS, was sent. This should happen automatically.
-18. Update IRC topic (`/msg chanserv TOPIC #systemd Version NNN released | Online resources https://systemd.io/`)
+18. Update topic on Matrix channel (https://matrix.to/#/#systemd-project:matrix.org)
 19. [FINAL] Create an empty -stable branch: `git push systemd origin/main:refs/heads/v${version}-stable`.
 20. [FINAL] Edit in the new -stable branch `.obs/workflows.yml`, changing `project` from `system:systemd` to `system:systemd:stable` and the branch from `main` to `v${version}-stable`. This should be backported to older active stable branches too.
 21. [FINAL] Build and upload the documentation (on the -stable branch): `ninja -C build doc-sync`
 22. [FINAL] Create a new `ci/v${version}-stable` branch for deb package builds on https://github.com/systemd/systemd-deb
-23. [FINAL] Switch `.semaphore/semaphore-runner.sh` and the `debian.branch` field in `tools/packaging.json`
+23. [FINAL] Switch `.semaphore/semaphore-runner.sh` and the `debian.ref` field in `tools/packaging.json`
     to the new `ci/v${version}-stable` branch on the -stable branch
 24. [FINAL] Change the Github Pages branch to the newly created branch (https://github.com/systemd/systemd/settings/pages) and set the 'Custom domain' to 'systemd.io'
 25. [FINAL] Update version number in `meson.version` to the devel version of the next release (e.g. from `256` to `257~devel`)
